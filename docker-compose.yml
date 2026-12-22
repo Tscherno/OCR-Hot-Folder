@@ -1,0 +1,39 @@
+services:
+  ocr-hotfolder:
+    image: ghcr.io/tscherno/ocr-hot-folder:latest
+    container_name: ocr-hotfolder
+    restart: unless-stopped
+    # On "docker stop" the running document is finished first (up to HF_STOP_TIMEOUT
+    # seconds); Docker must wait a little longer than that before it kills the container.
+    stop_grace_period: 60s
+    # Upper limits for the load on the host. The recognition uses at most 4 cores and
+    # about 2.5 GB by itself; these also hold if something goes wrong.
+    # On a machine with fewer than 4 cores put HF_CPUS=2 (its number of cores) into ".env".
+    cpus: ${HF_CPUS:-4}
+    mem_limit: 5g
+    memswap_limit: 5g
+    # Owner of the results: HF_UID and HF_GID in ".env", root if not set. The folder "data"
+    # must belong to the same user (see README).
+    user: "${HF_UID:-0}:${HF_GID:-0}"
+    ports:
+      - "${HF_WEB_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-UTC}
+      # Login for the web page. Required: on the network the service refuses to start
+      # without one. Put the password into a file ".env" next to this file:
+      #   HF_PASSWORD=a-long-password
+      HF_PASSWORD: ${HF_PASSWORD:?set HF_PASSWORD in the file .env next to docker-compose.yml}
+      # No login, behind a reverse proxy that does its own: remove the line above, add
+      #   HF_INSECURE_NO_LOGIN: "1"
+      # and put the host name of the proxy into HF_ALLOWED_HOSTS.
+      # These can be set in ".env" as well, the README explains them.
+      HF_USER: ${HF_USER:-admin}
+      HF_TRUSTED_PROXIES: ${HF_TRUSTED_PROXIES:-}
+      HF_ALLOWED_HOSTS: ${HF_ALLOWED_HOSTS:-}
+      HF_AUTO_RESUME: ${HF_AUTO_RESUME:-}
+      HF_STOP_TIMEOUT: ${HF_STOP_TIMEOUT:-55}
+    volumes:
+      # Settings, tasks, logs and the default in/out folders live here.
+      - ./data:/data
+      # Mount scanner shares or NAS folders as extra paths, e.g.:
+      # - /mnt/scans:/scans

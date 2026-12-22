@@ -1,0 +1,8 @@
+*.onnx binary
+
+# Files read inside Linux containers keep LF line endings on every checkout.
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+*.xml text eol=lf

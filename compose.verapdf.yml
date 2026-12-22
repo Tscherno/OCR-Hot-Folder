@@ -1,0 +1,18 @@
+# Checks archive files with veraPDF. Needs the source folder, the image is built with Java:
+#   VERAPDF_JAR=/path/cli.jar docker compose -f docker-compose.yml -f compose.verapdf.yml up -d --build
+services:
+  ocr-hotfolder:
+    image: ocr-hotfolder:java
+    build:
+      context: .
+      args:
+        HF_JAVA: "1"
+    environment:
+      HF_VERAPDF: /opt/verapdf/cli.jar
+    volumes:
+      - type: bind
+        source: ${VERAPDF_JAR:?set the path of the veraPDF CLI JAR}
+        target: /opt/verapdf/cli.jar
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="{{lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} | OCR Hot Folder</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/png" href="/icon.png">
+<script src="/login.js" defer></script>
+</head>
+<body class="door">
+<main>
+  <form id="login" data-unreachable="{{unreachable}}">
+    <h1><img src="/icon.png" alt="" width="36" height="36">OCR Hot Folder</h1>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <label for="password">{{password}}</label>
+    <input type="password" id="password" name="password" autocomplete="current-password" required autofocus>
+    <p class="problem" role="alert"></p>
+    <button class="primary">{{title}}</button>
+  </form>
+</main>
+</body>
+</html>

@@ -1,0 +1,1480 @@
+//! Quality mode. Geometry is measured before enlarging the page. A scan is
+//! never replaced by a synthetic reconstruction of the recognised characters.
+use crate::ocr::{self, Line, PageText};
+mod print;
+pub use print::{record_readings, resolve_print, Reading};
+use image::{imageops, Rgb, RgbImage};
+
+/// Check the JPEG stream without loading a second large copy. A thumbnail
+/// inside APP1 is not evidence that the actual image is complete.
+pub fn jpeg_complete(path: &std::path::Path) -> std::io::Result<bool> {
+    has_jpeg_end(std::io::BufReader::new(std::fs::File::open(path)?))
+}
+fn has_jpeg_end(mut r: impl std::io::Read + std::io::Seek) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let mut pair = [0u8; 2];
+    r.read_exact(&mut pair)?;
+    if pair != [0xff, 0xd8] {
+        return Ok(false);
+    }
+    let mut scan = false;
+    let mut previous = false;
+    let mut buf = [0u8; 32768];
+    loop {
+        if !scan {
+            if r.read_exact(&mut pair).is_err() {
+                return Ok(false);
+            }
+            if pair[0] != 255 {
+                return Ok(false);
+            }
+            while pair[1] == 255 {
+                r.read_exact(&mut pair[1..])?;
+            }
+            if pair[1] == 0xd9 {
+                return Ok(false);
+            }
+            if pair[1] == 1 || (0xd0..=0xd7).contains(&pair[1]) {
+                continue;
+            }
+            scan = pair[1] == 0xda;
+            r.read_exact(&mut pair)?;
+            let n = u16::from_be_bytes(pair);
+            if n < 2 {
+                return Ok(false);
+            }
+            r.seek(SeekFrom::Current(i64::from(n) - 2))?;
+            continue;
+        }
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if previous && buf[0] == 0xd9 || buf[..n].windows(2).any(|p| p == [255, 0xd9]) {
+            return Ok(true);
+        }
+        previous = buf[n - 1] == 255;
+    }
+}
+
+/// Broad, translucent vertical scanner bands. Require several distinct
+/// troughs and a consistent profile from leading to trailing paper edge.
+/// Never interpolate across ink or touch coloured pixels.
+pub fn repair_bands(img: &mut RgbImage, sensitivity: u8) -> usize {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 350 || h < 400 {
+        return 0;
+    }
+    let mut profile = vec![255u8; w];
+    for (x, value) in profile.iter_mut().enumerate() {
+        let mut parts = [0u8; 5];
+        for (i, tone) in parts.iter_mut().enumerate() {
+            let mut rows = [0u8; 35];
+            for (j, v) in rows.iter_mut().enumerate() {
+                let y = (i * 35 + j) * h / 175;
+                let [r, g, b] = img.get_pixel(x as u32, y as u32).0;
+                *v = r.max(g).max(b);
+            }
+            *tone = *rows.select_nth_unstable(23).1;
+        }
+        parts.sort_unstable();
+        if parts[4] - parts[0] <= 20 && parts[2] >= 165 {
+            *value = parts[2];
+        }
+    }
+    let mut count = 0;
+    let mut end = 0;
+    while end < w {
+        if profile[end] > 250 {
+            end += 1;
+            continue;
+        }
+        let start = end;
+        while end < w && profile[end] <= 250 {
+            end += 1;
+        }
+        if start < 5 || end + 5 > w || !(10..=w / 22).contains(&(end - start)) {
+            continue;
+        }
+        if profile[start - 5..start].iter().chain(&profile[end..end + 5]).any(|&v| v < 249) {
+            continue;
+        }
+        // Require the same shading right at both feed edges too. A
+        // shaded column inside an almost full-page table must survive.
+        let matches_edge = |y: usize| {
+            let mut matching = 0;
+            for (dx, &tone) in profile[start..end].iter().enumerate() {
+                let hits = (0..8)
+                    .filter(|i| {
+                        let p = img.get_pixel((start + dx) as u32, (y + i * (h / 400)) as u32);
+                        p.0.iter().all(|&c| c.abs_diff(tone) <= 14)
+                    })
+                    .count();
+                if hits >= 5 {
+                    matching += 1;
+                }
+            }
+            matching
+        };
+        let (top, bottom) = (matches_edge(0), matches_edge(h - 8 * (h / 400)));
+        if top.min(bottom) * 3 < (end - start) * 2 || (top + bottom) * 2 < (end - start) * 3 {
+            continue;
+        }
+        let mut valleys = 0;
+        let mut low = 255u8;
+        let mut inside = false;
+        for &v in &profile[start..end] {
+            if !inside && v < 232 + sensitivity / 10 {
+                inside = true;
+                valleys += 1;
+                low = v;
+            }
+            low = low.min(v);
+            if inside && v >= low.saturating_add(12) {
+                inside = false;
+                low = 255;
+            }
+        }
+        if valleys < 2 || !profile[start..end].iter().any(|&v| v < 225) {
+            continue;
+        }
+        for row in img.rows_mut() {
+            for (p, &tone) in row.skip(start).zip(&profile[start..end]) {
+                let [r, g, b] = p.0;
+                let v = r.min(g).min(b);
+                if v < 100 || r.max(g).max(b) - v > 16 {
+                    continue;
+                }
+                let boost = (255 - tone) as u32 * (v - 100) as u32 / (tone - 100) as u32;
+                for c in &mut p.0 {
+                    *c = c.saturating_add(boost.min(255) as u8);
+                }
+            }
+        }
+        count += 1;
+    }
+    count
+}
+
+pub fn plausible_text(s: &str) -> bool {
+    let mut bad = 0;
+    let mut letters = 0;
+    let mut same = 0;
+    let mut prev = ' ';
+    let mut count = 0;
+    for c in s.chars().filter(|c| !c.is_whitespace()) {
+        count += 1;
+        if c.is_alphanumeric() {
+            letters += 1;
+        }
+        if c == '\u{fffd}' || c.is_control() || matches!(c, '\u{e000}'..='\u{f8ff}') {
+            bad += 1;
+        }
+        if c == prev && c.is_alphabetic() {
+            same += 1;
+            if same > 6 {
+                bad += 1;
+            }
+        } else {
+            same = 0;
+        }
+        prev = c;
+    }
+    let tokens = s.split_whitespace().count();
+    let singles = s.split_whitespace().filter(|w| w.chars().count() == 1).count();
+    letters >= 20 && letters * 2 >= count && bad * 50 <= count && !(tokens >= 16 && singles * 5 > tokens * 4)
+}
+
+pub fn photo(img: &RgbImage) -> bool {
+    let (mut n, mut colored, mut mid, mut light) = (0, 0, 0, 0);
+    for p in img.pixels().step_by(43) {
+        let v = p.0;
+        let y = (v[0] as u16 + 2 * v[1] as u16 + v[2] as u16) / 4;
+        n += 1;
+        if y >= 200 {
+            light += 1;
+        }
+        if (35..200).contains(&y) {
+            mid += 1;
+        }
+        if v.iter().max().unwrap() - v.iter().min().unwrap() > 38 {
+            colored += 1;
+        }
+    }
+    colored * 3 > n || (light * 4 < n && mid * 2 > n)
+}
+
+/// Estimate paper from the upper quantile per tile, interpolate between tile
+/// centres. Gray text on light paper benefits from a black-point adjustment.
+/// Preserve colour annotations and shaded fields, avoid hard thresholds at text edges.
+pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return (0, 10);
+    }
+    let tile = (dpi * 0.14).round().clamp(16., 64.) as usize;
+    let (nx, ny) = (w.div_ceil(tile), h.div_ceil(tile));
+    let g = imageops::grayscale(img);
+    let gray = g.as_raw();
+    let mut bg = vec![255f32; nx * ny];
+    let mut flat = vec![false; nx * ny];
+    let mut global = [0usize; 256];
+    for j in 0..ny {
+        for i in 0..nx {
+            let mut hist = [0usize; 256];
+            let mut n = 0;
+            for y in j * tile..h.min((j + 1) * tile) {
+                for x in i * tile..w.min((i + 1) * tile) {
+                    let v = gray[y * w + x] as usize;
+                    hist[v] += 1;
+                    global[v] += 1;
+                    n += 1;
+                }
+            }
+            let mut acc = 0;
+            for (v, k) in hist.iter().enumerate() {
+                acc += k;
+                if acc * 10 >= n * 8 {
+                    bg[j * nx + i] = v as f32;
+                    let plateau: usize = hist[v.saturating_sub(2)..=(v + 2).min(255)].iter().sum();
+                    flat[j * nx + i] = plateau * 10 >= n * 8 && n * 2 >= tile * tile;
+                    break;
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    let black = global
+        .iter()
+        .position(|v| {
+            n += v;
+            n * 250 >= w * h
+        })
+        .unwrap_or(0);
+    // An abrupt step followed by a flat plateau is likely a shaded form field.
+    // Flood only tiles of the same tone. Gradual changes remain correctable.
+    let mut field = vec![false; bg.len()];
+    let mut stack = Vec::new();
+    let neighbors = |i: usize| {
+        [
+            if i % nx > 0 { i - 1 } else { i },
+            if i % nx + 1 < nx { i + 1 } else { i },
+            if i >= nx { i - nx } else { i },
+            if i + nx < bg.len() { i + nx } else { i },
+        ]
+    };
+    for i in 0..bg.len() {
+        if flat[i]
+            && bg[i] < 240.
+            && neighbors(i).iter().any(|&j| bg[j] - bg[i] > 22.)
+            && neighbors(i).iter().any(|&j| i != j && flat[j] && (bg[j] - bg[i]).abs() <= 1.)
+        {
+            field[i] = true;
+            stack.push(i);
+        }
+    }
+    while let Some(i) = stack.pop() {
+        for j in neighbors(i) {
+            if !field[j] && flat[j] && bg[j] < 240. && (bg[j] - bg[i]).abs() <= 1. {
+                field[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    let noise = ocr::noise_level(img);
+    let gain = if (90..213).contains(&black) { (208. / (255 - black) as f32).clamp(1., 2.8) } else { 1. };
+    let axis = |x: usize, end: usize| {
+        let p = ((x as f32 + 0.5) / tile as f32 - 0.5).clamp(0., (end - 1) as f32);
+        (p as usize, (p as usize + 1).min(end - 1), p.fract())
+    };
+    let xs: Vec<_> = (0..w).map(|x| axis(x, nx)).collect();
+    for (y, row) in img.rows_mut().enumerate() {
+        let (a, b, f) = axis(y, ny);
+        for (x, p) in row.enumerate() {
+            if field[(y / tile) * nx + x / tile] {
+                continue;
+            }
+            let (l, r, s) = xs[x];
+            let across = |j: usize| bg[j * nx + l] * (1. - s) + bg[j * nx + r] * s;
+            let white = across(a) * (1. - f) + across(b) * f;
+            let spread = p.0.iter().max().unwrap() - p.0.iter().min().unwrap();
+            if white < 145. || spread > 24 {
+                continue;
+            }
+            let delta = white - gray[y * w + x] as f32;
+            // Do not bleach solid gray regions (tables and photographs).
+            let neighbors = [a * nx + l, a * nx + r, b * nx + l, b * nx + r];
+            let step = neighbors.iter().map(|&i| (bg[i] - white).abs()).fold(0., f32::max);
+            if step > 35. {
+                continue;
+            }
+            let local_gain = if white > 227. { gain } else { 1. };
+            let target = if delta < (7. + noise.min(7.) * 1.6) && white >= 216. {
+                255.
+            } else {
+                (255. - delta * local_gain * 255. / white).clamp(0., 255.)
+            };
+            let correction = target - gray[y * w + x] as f32;
+            for c in &mut p.0 {
+                *c = (*c as f32 + correction).round().clamp(0., 255.) as u8;
+            }
+        }
+    }
+    (black as u8, (gain * 10.).round() as u8)
+}
+
+/// Select the text angle using local contrast edges, independent of paper
+/// brightness and away from the scanner frame. Fractional row votes avoid
+/// favouring integer slopes. A narrow second search resolves sub-degree skew.
+pub fn skew(img: &RgbImage) -> f32 {
+    let scale = (1550. / img.width().max(img.height()) as f32).min(1.);
+    let gray = imageops::grayscale(img);
+    let g = if scale < 1. {
+        imageops::resize(
+            &gray,
+            ((img.width() as f32 * scale) as u32).max(1),
+            ((img.height() as f32 * scale) as u32).max(1),
+            imageops::FilterType::Triangle,
+        )
+    } else {
+        gray
+    };
+    let (w, h) = (g.width() as usize, g.height() as usize);
+    if w < 60 || h < 60 {
+        return 0.;
+    }
+    let mut points = vec![];
+    let a = g.as_raw();
+    for y in (h / 32).max(3)..h - (h / 32).max(3) {
+        for x in w / 32..w - w / 32 {
+            let i = y * w + x;
+            if a[i] < 205 && a[i - 2 * w].saturating_sub(a[i]) > 50 {
+                points.push((x as f32, y as f32));
+            }
+        }
+    }
+    if points.len() > w * h / 8 {
+        return 0.;
+    }
+    let angle = project(&points, w, h);
+    if angle.abs() > 0.2 {
+        return angle;
+    }
+    // Soft edges on thermal paper can span more than two pixels. Use
+    // locally dark ink relative to a running box mean as a second signal.
+    let mut sum = vec![0u64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0;
+        for x in 0..w {
+            row += a[y * w + x] as u64;
+            sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let at = |x: usize, y: usize| sum[y * (w + 1) + x];
+    points.clear();
+    let r = (w.max(h) / 84).clamp(6, 20);
+    for y in r.max(h / 25)..h - r.max(h / 25) {
+        for x in r.max(w / 20)..w - r.max(w / 20) {
+            let v = at(x + r, y + r) + at(x - r, y - r) - at(x - r, y + r) - at(x + r, y - r);
+            if (a[y * w + x] as u64 + 40) * ((4 * r * r) as u64) < v {
+                points.push((x as f32, y as f32));
+            }
+        }
+    }
+    if points.len() > w * h / 6 {
+        return angle;
+    }
+    let alt = project(&points, w, h);
+    if alt.abs() > 0.25 {
+        alt
+    } else {
+        angle
+    }
+}
+fn project(points: &[(f32, f32)], w: usize, h: usize) -> f32 {
+    if points.len() < 120 {
+        return 0.;
+    }
+    let score = |angle: f32| {
+        let t = angle.to_radians().tan();
+        let mut row = vec![0f64; h + w / 2 + 6];
+        for &(x, y) in points.iter().step_by(points.len().div_ceil(48000)) {
+            let v = y + (w as f32 * 0.5 - x) * t + w as f32 * 0.25;
+            row[v as usize] += (1. - v.fract()) as f64;
+            row[v as usize + 1] += v.fract() as f64;
+        }
+        row.windows(3).map(|r| (r[0] + 2. * r[1] + r[2]).powi(2)).sum::<f64>()
+    };
+    let zero = score(0.);
+    let mut best = (0., zero);
+    for k in -48..=48 {
+        let angle = k as f32 * 0.25;
+        let v = score(angle);
+        if v > best.1 {
+            best = (angle, v);
+        }
+    }
+    // A small slip placed obliquely on a larger sheet can exceed 12°.
+    // Require a much clearer peak before accepting such a large rotation.
+    let central = best.1;
+    let mut outer = best;
+    for k in 49..=80 {
+        for sign in [-1., 1.] {
+            let angle = k as f32 * 0.25 * sign;
+            let v = score(angle);
+            if v > outer.1 {
+                outer = (angle, v);
+            }
+        }
+    }
+    if outer.1 > central * 1.10 && outer.1 > zero * 1.20 && outer.0.abs() < 20. {
+        best = outer;
+    }
+    let center = best.0;
+    for k in -12..=12 {
+        let angle = center + k as f32 * 0.02;
+        let v = score(angle);
+        if v > best.1 {
+            best = (angle, v);
+        }
+    }
+    if best.1 < zero * 1.025 || (center.abs() == 12. && best.0.abs() > 11.9) || best.0.abs() > 19.9 || best.0.abs() < 0.09 {
+        0.
+    } else {
+        best.0
+    }
+}
+
+/// Long receipts can curve gradually along the feed direction. Fit
+/// angle = middle + drift * relative_height, requiring independent
+/// support near both ends. Two unrelated slips must not form one arc.
+fn receipt_angles(img: &RgbImage) -> Option<(f64, f64)> {
+    let (width, height) = img.dimensions();
+    let aspect = height as f64 / width as f64;
+    if width < 240 || !(2.5..=10.).contains(&aspect) {
+        return None;
+    }
+    let w = width.min(680) as usize;
+    let h = (w as f64 * aspect).round() as usize;
+    let gray = imageops::grayscale(img);
+    let g = imageops::resize(&gray, w as u32, h as u32, imageops::FilterType::Triangle);
+    let bands = (aspect * 1.7).round().clamp(6., 12.) as usize;
+    let mut samples = Vec::new();
+    for i in 0..bands {
+        let (lo, hi) = (i * h / bands, (i + 1) * h / bands);
+        let mut points = vec![];
+        for y in lo + 3..hi {
+            for x in w / 32..w - w / 32 {
+                let p = y * w + x;
+                if g.as_raw()[p] < 200 && g.as_raw()[p - 3 * w].saturating_sub(g.as_raw()[p]) > 45 {
+                    points.push((x as f32, (y - lo) as f32));
+                }
+            }
+        }
+        if points.len() < w || points.len() > w * (hi - lo) / 6 {
+            continue;
+        }
+        let a = project(&points, w, hi - lo) as f64;
+        if a.abs() < 13. {
+            samples.push(((i as f64 + 0.5) / bands as f64 - 0.5, a));
+        }
+    }
+    let n = samples.len() as f64;
+    if samples.len() * 5 < bands * 4 || samples.first()?.0 > -0.3 || samples.last()?.0 < 0.3 {
+        return None;
+    }
+    let mean = samples.iter().map(|p| p.0).sum::<f64>() / n;
+    let avg = samples.iter().map(|p| p.1).sum::<f64>() / n;
+    let drift = samples.iter().map(|(x, y)| (x - mean) * (y - avg)).sum::<f64>()
+        / samples.iter().map(|(x, _)| (x - mean).powi(2)).sum::<f64>();
+    let mid = avg - mean * drift;
+    let error = samples.iter().map(|(x, y)| (y - mid - x * drift).powi(2)).sum::<f64>() / n;
+    if !(2.5..=16.).contains(&drift.abs())
+        || error > 0.42
+        || error > drift * drift * 0.008
+        || samples.iter().any(|(x, y)| (y - mid - x * drift).abs() > 1.3)
+    {
+        return None;
+    }
+    Some((mid, drift))
+}
+
+pub fn straighten_receipt(img: &RgbImage) -> Option<(RgbImage, f64, f64)> {
+    let (mid, drift) = receipt_angles(img)?;
+    let (w, h) = img.dimensions();
+    let (cx, cy) = ((w - 1) as f64 / 2., (h - 1) as f64 / 2.);
+    let a = mid.to_radians();
+    let k = drift.to_radians() / h as f64;
+    let (s, c) = a.sin_cos();
+    // Invert the circular map at the perimeter to preserve all margins.
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut include = |x: u32, y: u32| {
+        let (dx, dy) = (x as f64 - cx, y as f64 - cy);
+        let (u, v) = (1. + k * (dx * c + dy * s), k * (dy * c - dx * s));
+        let (i, j) = ((u.hypot(v) - 1.) / k, v.atan2(u) / k);
+        bounds[0] = bounds[0].min(i);
+        bounds[1] = bounds[1].min(j);
+        bounds[2] = bounds[2].max(i);
+        bounds[3] = bounds[3].max(j);
+    };
+    for x in 0..w {
+        include(x, 0);
+        include(x, h - 1);
+    }
+    for y in 0..h {
+        include(0, y);
+        include(w - 1, y);
+    }
+    let [left, top, right, bottom] = bounds;
+    let (nw, nh) = ((right - left).ceil() as u32 + 3, (bottom - top).ceil() as u32 + 3);
+    if u64::from(nw) * u64::from(nh) > u64::from(w) * u64::from(h) * 2 {
+        return None;
+    }
+    let mut flat = RgbImage::from_pixel(nw, nh, Rgb([255; 3]));
+    for (y, row) in flat.rows_mut().enumerate() {
+        let (sn, cs) = (a + k * (y as f64 + top - 1.)).sin_cos();
+        let (x0, y0) = (cx + (cs - c) / k, cy + (sn - s) / k);
+        for (x, p) in row.enumerate() {
+            let u = x as f64 + left - 1.;
+            let (xx, yy) = (x0 + cs * u, y0 + sn * u);
+            if xx < -0.5 || yy < -0.5 || xx > w as f64 - 0.5 || yy > h as f64 - 0.5 {
+                continue;
+            }
+            let (xx, yy) = (xx.max(0.), yy.max(0.));
+            let (i, j) = (xx as u32, yy as u32);
+            let (i1, j1) = ((i + 1).min(w - 1), (j + 1).min(h - 1));
+            let (fx, fy) = (xx.fract(), yy.fract());
+            for ch in 0..3 {
+                let sample = |r| img.get_pixel(i, r)[ch] as f64 * (1. - fx) + img.get_pixel(i1, r)[ch] as f64 * fx;
+                p[ch] = (sample(j) * (1. - fy) + sample(j1) * fy).round() as u8;
+            }
+        }
+    }
+    Some((flat, mid - drift / 2., mid + drift / 2.))
+}
+
+/// Expand only if foreground would leave the original page during rotation.
+pub fn rotate(img: &RgbImage, deg: f32) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let (s, c) = deg.to_radians().sin_cos();
+    let (cx, cy) = (w as f32 / 2., h as f32 / 2.);
+    let (mut px, mut py) = (0., 0.);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0.iter().all(|v| *v >= 172) {
+            continue;
+        }
+        let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+        px = f32::max(px, (c * dx + s * dy).abs() - cx + 2.);
+        py = f32::max(py, (-s * dx + c * dy).abs() - cy + 2.);
+    }
+    let (px, py) = (px.ceil() as u32, py.ceil() as u32);
+    if (w as u64 + 2 * px as u64) * (h as u64 + 2 * py as u64) > 2 * w as u64 * h as u64 {
+        return img.clone();
+    }
+    if px == 0 && py == 0 {
+        return ocr::rotate_small(img, deg);
+    }
+    let mut padded = RgbImage::from_pixel(w + 2 * px, h + 2 * py, Rgb([255; 3]));
+    imageops::replace(&mut padded, img, px as i64, py as i64);
+    ocr::rotate_small(&padded, deg)
+}
+
+/// Thermal prints and dot matrix originals often have discontinuous strokes.
+/// This filter only touches the normalized OCR input at 48 px line height.
+pub fn strengthen(line: &mut RgbImage) {
+    let gray = imageops::grayscale(line);
+    let mut histogram = [0usize; 256];
+    for v in gray.as_raw() {
+        histogram[*v as usize] += 1;
+    }
+    let quantile = |percent: usize| {
+        let mut sum = 0;
+        histogram
+            .iter()
+            .position(|k| {
+                sum += k;
+                sum * 100 >= gray.as_raw().len() * percent
+            })
+            .unwrap_or(255) as i32
+    };
+    let (low, high) = (quantile(3), quantile(84));
+    if high - low < 20 {
+        return;
+    }
+    let (w, h) = line.dimensions();
+    for (x, y, p) in line.enumerate_pixels_mut() {
+        let mut darkest = 255;
+        for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                darkest = darkest.min(gray.get_pixel(xx, yy)[0] as i32);
+            }
+        }
+        let v = (gray.get_pixel(x, y)[0] as i32 + 3 * darkest) / 4;
+        *p = Rgb([((v - low) * 270 / (high - low)).clamp(0, 255) as u8; 3]);
+    }
+}
+
+pub fn needs_stroke_retry(readings: &[Line]) -> bool {
+    if readings.len() < 2 || readings[0].words.len() > 8 {
+        return false;
+    }
+    let text = readings[0].text();
+    let disputed = readings.iter().skip(1).filter(|l| l.text() != text).count();
+    disputed > 0
+        && readings.iter().flat_map(|l| &l.words).any(|w| {
+            let n = w.text.chars().filter(|c| c.is_ascii_digit()).count();
+            let mixed = n > 0 && w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3;
+            let price = n >= 2 && w.text.contains([',', '.']) && !amount(&w.text) && w.text.len() < 12;
+            w.conf < 0.76 || (mixed && w.conf < 0.95) || (price && w.conf < 0.93)
+        })
+}
+
+/// Only promote an amount that a second reading actually saw. Never fabricate
+/// a digit by replacing letters in arbitrary identifiers.
+fn amount(s: &str) -> bool {
+    let s = s.trim_matches(|c: char| matches!(c, '€' | '$' | '-' | '+'));
+    s.rsplit_once([',', '.']).is_some_and(|(a, b)| {
+        !a.is_empty()
+            && a.bytes().any(|c| c.is_ascii_digit())
+            && a.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b','))
+            && b.len() == 2
+            && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+fn overlap(a: &ocr::Word, b: &ocr::Word) -> f32 {
+    let dx = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.);
+    let dy = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.);
+    let intersection = dx * dy;
+    intersection / ((a.x1 - a.x0) * (a.y1 - a.y0) + (b.x1 - b.x0) * (b.y1 - b.y0) - intersection).max(1.)
+}
+
+// Resolve zero/O only if the alternate word was actually read, with context
+// for a weekday range or an initialism. Keep model / invoice numbers intact.
+fn letter_context(w: &str, alt: &str, line: &str) -> bool {
+    if !w.contains('0') || w.replace('0', "O") != alt || alt.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let weekday = |s: &str| matches!(s, "MO" | "DI" | "MI" | "DO" | "FR" | "SA" | "SO" | "TU" | "WE" | "TH" | "SU");
+    if weekday(alt) && line.contains(':') && line.split_whitespace().any(weekday) && line.contains(['-', '–']) {
+        return true;
+    }
+    let letters = alt.chars().filter(|c| c.is_ascii_uppercase()).count();
+    letters >= 4 && alt.matches('.').count() >= 2 && alt.chars().all(|c| c.is_ascii_uppercase() || matches!(c, '.' | '-'))
+}
+
+/// Normalise only external punctuation. A different decimal separator or
+/// a missing digit matters. Keep identifiers intact and flag doubtful amounts.
+fn numeric_key(s: &str) -> String {
+    s.trim_matches(|c: char| matches!(c, '€' | '$' | ':' | ';' | '(' | ')')).to_string()
+}
+
+fn conflict(word: &ocr::Word, votes: &std::collections::BTreeMap<&str, (usize, f32)>) -> bool {
+    let count = word.text.chars().filter(|c| c.is_ascii_digit()).count();
+    if count == 0 {
+        return false;
+    }
+    if word.conf < 0.8 {
+        return true;
+    }
+    if count < 2 {
+        return false;
+    }
+    let key = numeric_key(&word.text);
+    let same = 1 + votes.iter().filter(|(s, _)| numeric_key(s) == key).map(|(_, v)| v.0).sum::<usize>();
+    let other = votes
+        .iter()
+        .filter(|(s, (_, score))| *score >= 0.68 && numeric_key(s) != key && s.chars().filter(|c| c.is_ascii_digit()).count() >= 2)
+        .map(|(_, v)| v.0)
+        .sum::<usize>();
+    other >= 2 && other * 2 >= same
+}
+
+/// A tall sliver read as one or two characters may be a sideways block.
+/// Re-read only that margin, never the main document. Require several
+/// confident words and keep all ordinary horizontal text intact.
+pub fn recover_margin(m: &ocr::Models, img: &RgbImage, params: &ocr::OcrParams, page: &mut PageText) -> bool {
+    let (w, h) = (img.width(), img.height());
+    if w < 350 || h < 500 || page.lines.len() < 5 {
+        return false;
+    }
+    let suspicious =
+        |v: &ocr::Word| (v.y1 - v.y0) > 0.42 * h as f32 && (v.y1 - v.y0) > 3. * (v.x1 - v.x0) && v.text.chars().count() <= 3;
+    let Some(hit) =
+        page.lines.iter().flat_map(|l| &l.words).find(|v| suspicious(v) && (v.x0 > 0.72 * w as f32 || v.x1 < 0.28 * w as f32))
+    else {
+        return false;
+    };
+    let width = w / 4;
+    let offset = if hit.x0 > 0.5 * w as f32 { w - width } else { 0 };
+    let inside = |v: &ocr::Word| {
+        let x = (v.x0 + v.x1) * 0.5;
+        x >= offset as f32 && x < (offset + width) as f32
+    };
+    if page.lines.iter().flat_map(|l| &l.words).any(|v| inside(v) && !suspicious(v) && v.text.chars().count() >= 3) {
+        return false;
+    }
+    let crop = imageops::crop_imm(img, offset, 0, width, h).to_image();
+    for dir in [-1, 1] {
+        let sideways = ocr::rotate_quarter(&crop, if dir < 0 { 90 } else { 270 });
+        let a = skew(&sideways);
+        let upright = if a.abs() <= 10. && a.abs() > 0.08 {
+            ocr::rotate_small(&sideways, a)
+        } else if a.abs() > 10. {
+            continue;
+        } else {
+            sideways
+        };
+        let Ok(mut extra) = m.recognize_page(&upright, params) else { continue };
+        extra.lines.retain(|line| {
+            line.height() < width as f32 * 0.28
+                && line.words.iter().filter(|v| v.conf > 0.85 && v.text.chars().filter(|c| c.is_alphabetic()).count() >= 3).count()
+                    >= 2
+        });
+        if extra.lines.is_empty() || extra.mean_confidence() < 0.86 || extra.lines.iter().map(|l| l.words.len()).sum::<usize>() < 7
+        {
+            continue;
+        }
+        let (s, c) = a.to_radians().sin_cos();
+        let (cx, cy) = (h as f32 / 2., width as f32 / 2.);
+        for line in &mut extra.lines {
+            line.vertical = dir;
+            line.x0 = w as f32;
+            line.y0 = h as f32;
+            line.x1 = 0.;
+            line.y1 = 0.;
+            for v in &mut line.words {
+                let (dx, dy) = ((v.x0 + v.x1) / 2. - cx, (v.y0 + v.y1) / 2. - cy);
+                let (x, y) = (cx + c * dx - s * dy, cy + s * dx + c * dy);
+                let (u, t) = if dir < 0 { (y, h as f32 - x) } else { (width as f32 - y, x) };
+                let (half_w, half_h) = ((v.y1 - v.y0) / 2., (v.x1 - v.x0) / 2.);
+                v.x0 = offset as f32 + (u - half_w).max(0.);
+                v.x1 = offset as f32 + (u + half_w).min(width as f32);
+                v.y0 = (t - half_h).max(0.);
+                v.y1 = (t + half_h).min(h as f32);
+                if v.x1 <= v.x0 || v.y1 <= v.y0 {
+                    return false;
+                }
+                line.x0 = line.x0.min(v.x0);
+                line.x1 = line.x1.max(v.x1);
+                line.y0 = line.y0.min(v.y0);
+                line.y1 = line.y1.max(v.y1);
+            }
+        }
+        for line in &mut page.lines {
+            line.words.retain(|v| !(inside(v) && suspicious(v)));
+        }
+        page.lines.retain(|l| !l.words.is_empty());
+        page.lines.extend(extra.lines);
+        return true;
+    }
+    false
+}
+
+/// Join only explicit decimal fragments such as "21," + "31" when
+/// nearby prices confirm the format. Never infer a missing digit or sign.
+pub fn join_amounts(page: &mut PageText) -> usize {
+    let mut joins = Vec::new();
+    for (i, line) in page.lines.iter().enumerate() {
+        if line.vertical != 0 {
+            continue;
+        }
+        for (j, pair) in line.words.windows(2).enumerate() {
+            let (a, b) = (&pair[0], &pair[1]);
+            let h = (a.y1 - a.y0).min(b.y1 - b.y0);
+            let gap = b.x0 - a.x1;
+            if h < 2. || gap < -0.15 * h || gap > 0.6 * h || (a.y1 - b.y1).abs() > 0.25 * h {
+                continue;
+            }
+            // A sequence like "1, 23 ,45" has two plausible boundaries.
+            // Leave all three pieces to review instead of merging twice.
+            if (a.text.ends_with([',', '.']) && line.words.get(j + 2).is_some_and(|w| w.text.starts_with([',', '.'])))
+                || (b.text.starts_with([',', '.']) && j > 0 && line.words[j - 1].text.ends_with([',', '.']))
+            {
+                continue;
+            }
+            let whole = a.text.trim_start_matches(['-', '+', '$', '€']);
+            let (integer, sep, frac) = if let Some(v) = whole.strip_suffix([',', '.']) {
+                (v, &whole[v.len()..], b.text.as_str())
+            } else if let Some(v) = b.text.strip_prefix([',', '.']) {
+                (whole, &b.text[..1], v)
+            } else {
+                continue;
+            };
+            if !(1..=6).contains(&integer.len())
+                || frac.len() != 2
+                || !integer.bytes().chain(frac.bytes()).all(|d| d.is_ascii_digit())
+            {
+                continue;
+            }
+            let mut supporting = 0;
+            let mut aligned = false;
+            for row in &page.lines[i.saturating_sub(14)..(i + 15).min(page.lines.len())] {
+                for w in &row.words {
+                    if amount(&w.text) && w.text.rsplit_once(sep).is_some_and(|(_, v)| v.len() == 2) {
+                        supporting += 1;
+                        aligned |= (w.x1 - b.x1).abs() < h && (w.y1 - b.y1).abs() > 0.55 * h;
+                    }
+                }
+            }
+            if supporting >= 2 && aligned {
+                joins.push((i, j));
+            }
+        }
+    }
+    for &(i, j) in joins.iter().rev() {
+        let words = &mut page.lines[i].words;
+        let right = words.remove(j + 1);
+        let left = &mut words[j];
+        left.text.push_str(&right.text);
+        left.x1 = right.x1;
+        left.conf = left.conf.min(right.conf);
+        left.check_number |= right.check_number;
+    }
+    joins.len()
+}
+
+/// Split a fused word only at a visible whitespace gap that is clearly
+/// larger than the other inter-letter gaps and yields two dictionary words.
+pub fn split_print(page: &mut PageText, img: &RgbImage, dict: &crate::dict::Dictionary) -> usize {
+    let mut n = 0;
+    for line in &mut page.lines {
+        if line.vertical != 0 {
+            continue;
+        }
+        for j in (0..line.words.len()).rev() {
+            let word = &line.words[j];
+            let text = &word.text;
+            if !(7..=30).contains(&text.len()) || !text.bytes().all(|c| c.is_ascii_alphabetic()) || dict.contains(text) {
+                continue;
+            }
+            let (x0, x1) = (word.x0 as u32, (word.x1 as u32).min(img.width()));
+            let (y0, y1) = (word.y0 as u32, (word.y1 as u32).min(img.height()));
+            if x1 <= x0 + 2 * text.len() as u32 || y1 <= y0 + 5 {
+                continue;
+            }
+            let mut last = None;
+            let mut first = x1;
+            let mut largest = (0, 0);
+            let mut second = 0;
+            for x in x0..x1 {
+                if !(y0..y1).any(|y| {
+                    let [r, g, b] = img.get_pixel(x, y).0;
+                    r as u16 + 2 * g as u16 + (b as u16) < 640
+                }) {
+                    continue;
+                }
+                first = first.min(x);
+                if let Some(prev) = last {
+                    let gap = x - prev - 1;
+                    if gap > largest.0 {
+                        second = largest.0;
+                        largest = (gap, x);
+                    } else {
+                        second = second.max(gap);
+                    }
+                }
+                last = Some(x);
+            }
+            let Some(end) = last else { continue };
+            let (gap, right) = largest;
+            let step = (end - first + 1) as f32 / (text.len() + 1) as f32;
+            if gap < 4 || gap < second * 2 || (gap as f32) < 0.80 * step || (gap as f32) < 0.20 * (y1 - y0) as f32 {
+                continue;
+            }
+            let cut = ((right as f32 - gap as f32 / 2. - first as f32) / step - 0.5).round() as usize;
+            if cut < 3 || cut > text.len() - 3 || !dict.contains(&text[..cut]) || !dict.contains(&text[cut..]) {
+                continue;
+            }
+            let mut tail = word.clone();
+            tail.text = text[cut..].to_string();
+            tail.x0 = right as f32;
+            line.words[j].text.truncate(cut);
+            line.words[j].x1 = (right - gap) as f32;
+            line.words.insert(j + 1, tail);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A fold can turn the decimal point into a digit with high confidence.
+/// Only flag an outlier between several nearby right-aligned amounts. An
+/// integer can be legitimate, so never insert a separator or change digits.
+pub fn flag_amount_columns(page: &mut PageText) {
+    let mut flags = Vec::new();
+    for (i, line) in page.lines.iter().enumerate() {
+        for (j, w) in line.words.iter().enumerate() {
+            let text = w.text.trim_matches(['€', '$', '-', '+']);
+            if !(3..=8).contains(&text.len()) || !text.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let h = w.y1 - w.y0;
+            if h < 1. {
+                continue;
+            }
+            let mut above = 0;
+            let mut below = 0;
+            let lo = i.saturating_sub(12);
+            let hi = (i + 13).min(page.lines.len());
+            for other in &page.lines[lo..hi] {
+                if let Some(v) = other.words.iter().find(|v| {
+                    let dy = (v.y0 - w.y0).abs();
+                    dy > 0.6 * h
+                        && dy < 10. * h
+                        && (v.x1 - w.x1).abs() < 0.8 * h
+                        && (0.55..1.7).contains(&((v.y1 - v.y0) / h))
+                        && amount(&v.text)
+                }) {
+                    if v.y0 < w.y0 {
+                        above += 1;
+                    } else {
+                        below += 1;
+                    }
+                }
+            }
+            if above > 0 && below > 0 && above + below >= 4 {
+                flags.push((i, j));
+            }
+        }
+    }
+    for (i, j) in flags {
+        page.lines[i].words[j].check_number = true;
+    }
+}
+
+pub fn vote(line: &mut Line, others: &[Line]) {
+    let context = line.text();
+    for w in &mut line.words {
+        let mut votes = std::collections::BTreeMap::<&str, (usize, f32)>::new();
+        for l in others {
+            let Some(v) = l.words.iter().max_by(|a, b| overlap(w, a).total_cmp(&overlap(w, b))) else { continue };
+            if overlap(w, v) < 0.48 {
+                continue;
+            }
+            let e = votes.entry(&v.text).or_default();
+            e.0 += 1;
+            e.1 = e.1.max(v.conf);
+        }
+        if let Some((&alt, &(_, conf))) =
+            votes.iter().find(|(alt, (_, conf))| *conf >= 0.76 && *conf + 0.16 >= w.conf && letter_context(&w.text, alt, &context))
+        {
+            w.text = alt.to_owned();
+            w.conf = conf;
+            continue;
+        }
+        w.check_number = conflict(w, &votes);
+        let same = 1 + votes.get(w.text.as_str()).map_or(0, |v| v.0);
+        let Some((&text, &(n, conf))) = votes.iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(a.1 .1.total_cmp(&b.1 .1))) else {
+            continue;
+        };
+        let money = amount(text)
+            && !amount(&w.text)
+            && w.text.contains([',', '.'])
+            && w.text.chars().filter(|c| c.is_ascii_digit()).count() >= 2;
+        if text != w.text && n >= 2 && ((n > same && conf + 0.03 >= w.conf) || (money && n >= same && conf >= 0.88)) {
+            w.text = text.into();
+            w.conf = conf;
+            w.check_number |= conflict(w, &votes);
+        }
+    }
+}
+
+/// Repeated readings of the same strengthened crop are correlated.
+/// Permit a correction only when an original crop independently read it.
+/// Never replace already recognized numbers through this fallback.
+pub fn check_strokes(line: &mut Line, original: &[Line], strengthened: &[Line]) {
+    for w in &mut line.words {
+        let mut votes = std::collections::BTreeMap::<&str, (usize, f32)>::new();
+        for l in strengthened {
+            let Some(v) = l.words.iter().max_by(|a, b| overlap(w, a).total_cmp(&overlap(w, b))) else {
+                continue;
+            };
+            if overlap(w, v) < 0.55 || v.conf < 0.75 {
+                continue;
+            }
+            let e = votes.entry(&v.text).or_default();
+            e.0 += 1;
+            e.1 = e.1.max(v.conf);
+        }
+        if w.text.chars().any(|c| c.is_ascii_digit()) {
+            w.check_number |= conflict(w, &votes);
+            continue;
+        }
+        if w.conf >= 0.82 {
+            continue;
+        }
+        if let Some((&alt, &(_, confidence))) = votes.iter().find(|(text, (n, conf))| {
+            *n >= 2
+                && *conf >= 0.92
+                && !text.chars().any(|c| c.is_ascii_digit())
+                && original.iter().flat_map(|l| &l.words).any(|v| v.text == **text && v.conf >= 0.78 && overlap(w, v) >= 0.55)
+        }) {
+            w.text = alt.to_owned();
+            w.conf = confidence;
+        }
+    }
+}
+
+pub fn fuse(primary: &mut PageText, other: &PageText) -> usize {
+    let mut changed = 0;
+    for l in &mut primary.lines {
+        let candidates: Vec<_> = other.lines.iter().filter(|v| v.y1 >= l.y0 && v.y0 <= l.y1).flat_map(|v| &v.words).collect();
+        for w in &mut l.words {
+            let Some(v) = candidates.iter().max_by(|a, b| overlap(w, a).total_cmp(&overlap(w, b))) else {
+                continue;
+            };
+            if overlap(w, v) < 0.60 {
+                continue;
+            }
+            if v.text != w.text && v.conf >= 0.85 {
+                print::record(w, v, false);
+            }
+            if w.conf >= 0.97 || v.text == w.text || v.conf < w.conf + 0.08 || v.conf < 0.92 {
+                continue;
+            }
+            if w.text.chars().any(|c| c.is_ascii_digit()) && !(!amount(&w.text) && amount(&v.text)) {
+                continue;
+            }
+            if w.text.chars().count().abs_diff(v.text.chars().count()) > 1 {
+                continue;
+            }
+            w.text.clone_from(&v.text);
+            w.conf = v.conf;
+            w.check_number |= v.check_number;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+pub fn correct(t: &mut PageText, rules: &str) {
+    if rules.is_empty() {
+        return;
+    }
+    let map: std::collections::HashMap<&str, &str> = rules
+        .lines()
+        .filter_map(|s| s.split_once("=>").or_else(|| s.split_once('=')))
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .collect();
+    for w in t.lines.iter_mut().flat_map(|l| &mut l.words) {
+        // As written, or without the punctuation around it.
+        let core = w.text.trim_matches(|c: char| !c.is_alphanumeric());
+        let fixed = match (map.get(w.text.as_str()), map.get(core)) {
+            (Some(right), _) => right.to_string(),
+            (_, Some(right)) => w.text.replacen(core, right, 1),
+            _ => continue,
+        };
+        w.text = fixed;
+        w.check_number = false;
+    }
+}
+
+/// Tighten horizontal word bounds within neighbouring midpoints. A shared
+/// baseline is retained so PDF readers do not break a line into fragments.
+pub fn align_words(img: &RgbImage, text: &mut PageText) {
+    let g = imageops::grayscale(img);
+    let threshold = ocr::otsu(&g).clamp(95, 200);
+    for line in &mut text.lines {
+        if line.vertical != 0 {
+            continue;
+        }
+        let old = line.words.clone();
+        let height = line.height().max(1.);
+        for (i, w) in line.words.iter_mut().enumerate() {
+            let left = if i == 0 { 0. } else { (old[i - 1].x1 + w.x0) * 0.5 };
+            let right = old.get(i + 1).map_or(img.width() as f32, |v| (w.x1 + v.x0) * 0.5);
+            let x0 = left.max(w.x0 - height * 0.14).max(0.) as u32;
+            let x1 = right.min(w.x1 + height * 0.14).ceil().min(img.width() as f32) as u32;
+            let top = w.y0.max(0.) as u32;
+            let bottom = w.y1.min(img.height() as f32) as u32;
+            let ink = |x: &u32| (top..bottom).any(|y| g.get_pixel(*x, y).0[0] <= threshold);
+            if let (Some(a), Some(b)) = ((x0..x1).find(ink), (x0..x1).rfind(ink)) {
+                if (b + 1 - a) as f32 > 0.62 * (w.x1 - w.x0) {
+                    w.x0 = a as f32;
+                    w.x1 = (b + 1) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// Split parallel prose columns only with repeated, wide, aligned gutters.
+/// Short or numeric rows belong to the separate table analyser.
+pub fn reading_order(t: &mut PageText) {
+    if t.lines.len() < 5 {
+        return;
+    }
+    let width = t.width as f32;
+    let mut best = (0, 0., 0, 0);
+    for k in 8..=12 {
+        let x = width * k as f32 / 20.;
+        let mut start = 0;
+        for (i, line) in t.lines.iter().enumerate() {
+            if line.vertical != 0 {
+                start = i + 1;
+                continue;
+            }
+            let split = line.words.partition_point(|w| w.x1 < x);
+            let prose =
+                |ws: &[ocr::Word]| ws.len() >= 3 && ws.iter().filter(|w| w.text.chars().any(|c| c.is_alphabetic())).count() >= 3;
+            if split == 0
+                || split >= line.words.len()
+                || line.words[split].x0 < x
+                || line.words[split].x0 - line.words[split - 1].x1 < line.height() * 1.7
+                || !prose(&line.words[..split])
+                || !prose(&line.words[split..])
+            {
+                start = i + 1;
+                continue;
+            }
+            if i + 1 - start > best.0 {
+                best = (i + 1 - start, x, start, i + 1);
+            }
+        }
+    }
+    let (n, x, a, b) = best;
+    if n < 5 {
+        return;
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for mut l in t.lines.drain(a..b) {
+        let mut r = l.clone();
+        r.words = l.words.split_off(l.words.partition_point(|w| w.x1 < x));
+        l.x1 = l.words.last().unwrap().x1;
+        r.x0 = r.words[0].x0;
+        left.push(l);
+        right.push(r);
+    }
+    t.lines.splice(a..a, left.into_iter().chain(right));
+}
+
+/// On short landscape snippets, the centre crop used for orientation often
+/// contains only part of one line. Validate the predicted rotation with two
+/// small OCR probes before committing it.
+pub fn confirm_rotation(m: &ocr::Models, img: &RgbImage, deg: u32) -> bool {
+    let s = (910. / img.width().max(img.height()) as f32).min(1.);
+    let small = imageops::resize(
+        img,
+        (img.width() as f32 * s).max(1.) as u32,
+        (img.height() as f32 * s).max(1.) as u32,
+        imageops::FilterType::Triangle,
+    );
+    let params = ocr::OcrParams { thorough: false, ..Default::default() };
+    let evidence = |pic: &RgbImage| {
+        m.recognize_page(pic, &params)
+            .map(|p| {
+                p.lines
+                    .iter()
+                    .flat_map(|l| &l.words)
+                    .map(|w| {
+                        let chars = w.text.chars().filter(|c| c.is_alphanumeric()).count().min(12);
+                        chars as f32 * (w.conf - 0.45).max(0.).powi(2)
+                    })
+                    .sum::<f32>()
+            })
+            .unwrap_or(0.)
+    };
+    let straight = evidence(&small);
+    let rotated = evidence(&ocr::rotate_quarter(&small, deg));
+    rotated > straight * 1.1 || (straight < 0.7 && rotated < 0.7 && deg != 180)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocr::Word;
+
+    #[test]
+    fn corrections_of_the_task() {
+        let words = ["Rechnnug,", "Rechnnug", "(Muller)", "a=b"].map(|t| ocr::Word { text: t.into(), ..Default::default() }).to_vec();
+        let mut t = PageText { lines: vec![ocr::Line { words, ..Default::default() }], ..Default::default() };
+        correct(&mut t, "Rechnnug = Rechnung\nMuller => Müller\n\n= x\n");
+        let words: Vec<&str> = t.lines[0].words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(words, ["Rechnung,", "Rechnung", "(Müller)", "a=b"]);
+    }
+
+    #[test]
+    fn embedded_thumbnail_is_not_the_main_jpeg() {
+        let mut bytes = vec![255, 216, 255, 225, 0, 6, 255, 216, 255, 217, 255, 218, 0, 2];
+        bytes.extend([0u8; 32767]);
+        bytes.push(255);
+        assert!(!has_jpeg_end(std::io::Cursor::new(&bytes)).unwrap());
+        bytes.extend([217, 0]);
+        assert!(has_jpeg_end(std::io::Cursor::new(&bytes)).unwrap());
+    }
+
+    #[test]
+    fn clustered_bands_preserve_crossings_and_shaded_columns() {
+        let mut pic = RgbImage::from_fn(720, 550, |x, y| match x {
+            100..=121 if y == 80 => Rgb([25; 3]),
+            100..=121 if y == 120 => Rgb([115, 160, 222]),
+            100..=105 | 112..=119 => Rgb([207; 3]),
+            106..=111 => Rgb([245; 3]),
+            310..=327 => Rgb([204; 3]),
+            350..=355 | 361..=367 if (18..530).contains(&y) => Rgb([210; 3]),
+            356..=360 if (18..530).contains(&y) => Rgb([246; 3]),
+            _ => Rgb([255; 3]),
+        });
+        let before = pic.clone();
+        assert_eq!(repair_bands(&mut pic, 50), 1);
+        for (x, y, p) in pic.enumerate_pixels() {
+            if (100..120).contains(&x) && y != 80 && y != 120 {
+                assert_eq!(p.0, [255; 3]);
+            } else {
+                assert_eq!(p, before.get_pixel(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn strongly_tilted_slip() {
+        let mut pic = RgbImage::from_pixel(1000, 700, Rgb([255; 3]));
+        for x in 35..382 {
+            if x % 13 < 9 {
+                for r in 0..15 {
+                    for t in 0..5 {
+                        pic.put_pixel(x, 35 + r * 32 + 3 * x / 10 + t, Rgb([26; 3]));
+                    }
+                }
+            }
+        }
+        let angle = skew(&pic);
+        assert!((angle - 16.7).abs() < 0.16, "{angle}");
+    }
+
+    #[test]
+    fn flags_missing_decimal_without_guessing() {
+        let mut page = PageText::default();
+        for (i, value) in ["1234", "1.99", "3.49", "6149", "0.35", "1.29"].iter().enumerate() {
+            let y = i as f32 * 20.;
+            let mut line = row(&format!("123 {value}"));
+            for (j, w) in line.words.iter_mut().enumerate() {
+                w.y0 = y;
+                w.y1 = y + 14.;
+                w.x1 = 55. + j as f32 * 140.;
+            }
+            page.lines.push(line);
+        }
+        let text = page.plain_text();
+        flag_amount_columns(&mut page);
+        assert!(page.lines[3].words[1].check_number);
+        assert_eq!(page.lines.iter().flat_map(|l| &l.words).filter(|w| w.check_number).count(), 1);
+        assert_eq!(page.plain_text(), text);
+    }
+
+    #[test]
+    fn decimal_fragments_require_a_separator_and_column() {
+        let mut page = PageText::default();
+        for (i, s) in ["6,50", "2, 35", "32 ,00", "6 00", "9,50", "2, 31", "2. 35"].iter().enumerate() {
+            let mut l = row(s);
+            for (j, w) in l.words.iter_mut().enumerate() {
+                w.y0 = 20. * i as f32;
+                w.y1 = w.y0 + 14.;
+                if s.contains(' ') && j == 0 {
+                    w.x1 = 9.;
+                }
+                if j == 1 {
+                    w.x0 = 12.;
+                    w.x1 = 22.;
+                    w.conf = 0.7;
+                    w.check_number = true;
+                }
+                if i == 5 && j == 1 {
+                    w.x0 = 31.;
+                    w.x1 = 42.;
+                }
+            }
+            page.lines.push(l);
+        }
+        assert_eq!(join_amounts(&mut page), 2);
+        assert_eq!(page.lines[1].text(), "2,35");
+        assert!(page.lines[1].words[0].check_number);
+        assert_eq!(page.lines[1].words[0].conf, 0.7);
+        assert_eq!(page.lines[2].text(), "32,00");
+        assert_eq!(page.lines[3].text(), "6 00");
+        assert_eq!(page.lines[5].text(), "2, 31");
+        assert_eq!(page.lines[6].text(), "2. 35");
+    }
+
+    #[test]
+    fn ambiguous_three_part_numbers_stay_separate() {
+        let mut line = row("1, 23 ,45");
+        for (i, w) in line.words.iter_mut().enumerate() {
+            w.x0 = i as f32 * 7.;
+            w.x1 = w.x0 + 6.;
+        }
+        let mut refs = vec![row("0,25"), row("1,50")];
+        for (i, r) in refs.iter_mut().enumerate() {
+            r.words[0].y0 = 20. + i as f32 * 20.;
+            r.words[0].y1 = r.words[0].y0 + 10.;
+        }
+        refs.insert(0, line);
+        let mut page = PageText { lines: refs, ..Default::default() };
+        assert_eq!(join_amounts(&mut page), 0);
+        assert_eq!(page.lines[0].text(), "1, 23 ,45");
+    }
+
+    #[test]
+    fn receipt_arc_needs_a_consistent_trend() {
+        for drift in [-9f64, 0., 9.] {
+            let mut img = RgbImage::from_pixel(440, 1760, Rgb([255; 3]));
+            for y in (70..1690).step_by(30) {
+                let a = (2. + drift * (y as f64 / 1760. - 0.5)).to_radians();
+                for x in 40..400 {
+                    if x % 14 < 10 {
+                        let k = (y as f64 + (x as f64 - 220.) * a.tan()).round() as u32;
+                        for t in 0..8 {
+                            img.put_pixel(x, k + t, Rgb([33; 3]));
+                        }
+                    }
+                }
+            }
+            if drift == 0. {
+                assert!(straighten_receipt(&img).is_none());
+                continue;
+            }
+            let (flat, top, bottom) = straighten_receipt(&img).unwrap();
+            assert!((bottom - top - drift).abs() < 0.6);
+            assert!(receipt_angles(&flat).is_none());
+            let ink = |i: &RgbImage| i.pixels().filter(|p| p[0] < 128).count() as f32;
+            assert!((0.95..1.05).contains(&(ink(&flat) / ink(&img))));
+        }
+    }
+
+    fn row(text: &str) -> Line {
+        let words = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, s)| {
+                let x = (i * 30 + if i >= 3 { 70 } else { 0 }) as f32;
+                Word { text: s.into(), x0: x, x1: x + 22., y1: 10., conf: 0.93, ..Default::default() }
+            })
+            .collect();
+        Line { words, y1: 10., x1: 250., ..Default::default() }
+    }
+
+    #[test]
+    fn rejects_corrupted_pdf_layer() {
+        assert!(plausible_text("Die Rechnung wurde bereits bezahlt."));
+        assert!(!plausible_text("A B C D E F G H I J K L M N O P Q R S T U V W X"));
+        assert!(!plausible_text("Rechnung mit kaputten Zeichen \u{fffd}\u{fffd}"));
+    }
+
+    #[test]
+    fn shadow_contrast_and_colour() {
+        let mut pic = RgbImage::from_fn(540, 370, |x, y| {
+            if (90..320).contains(&x) && (64..256).contains(&y) {
+                Rgb([183; 3])
+            } else if x < 35 {
+                Rgb([12, 36, 208])
+            } else {
+                Rgb([(255 - x / 12) as u8; 3])
+            }
+        });
+        assert!(!photo(&pic));
+        level(&mut pic, 150.);
+        assert_eq!(pic.get_pixel(175, 160).0, [183; 3]);
+        assert_eq!(pic.get_pixel(13, 80).0, [12, 36, 208]);
+        assert!(pic.get_pixel(455, 300)[0] > 249);
+        let mut crease = RgbImage::from_fn(540, 370, |x, y| {
+            let d = (y as f32 - 180. - 0.02 * x as f32) / 41.;
+            Rgb([(255. - 80. * (-d * d).exp()) as u8; 3])
+        });
+        level(&mut crease, 150.);
+        let shadow: u32 = (60..490).map(|x| crease.get_pixel(x, 180 + x / 50)[0] as u32).sum();
+        assert!(shadow / 430 > 228, "{}", shadow / 430);
+        let mut faded = RgbImage::from_pixel(120, 160, Rgb([245; 3]));
+        for x in 20..80 {
+            for y in 40..49 {
+                faded.put_pixel(x, y, Rgb([179; 3]));
+            }
+        }
+        level(&mut faded, 150.);
+        assert!(faded.get_pixel(23, 43)[0] < 120);
+        assert!(photo(&RgbImage::from_pixel(50, 50, Rgb([196, 78, 10]))));
+    }
+
+    #[test]
+    fn straighten_preserves_margins() {
+        let mut pic = RgbImage::from_pixel(760, 580, Rgb([255; 3]));
+        for x in 45..700 {
+            if x % 19 < 12 {
+                for r in 0..10 {
+                    for t in 0..6 {
+                        pic.put_pixel(x, 35 + r * 42 + x / 8 + t, Rgb([22; 3]));
+                    }
+                }
+            }
+        }
+        let angle = skew(&pic);
+        assert!((angle - 7.125).abs() < 0.12, "{angle}");
+        pic.put_pixel(1, 1, Rgb([0; 3]));
+        let flat = rotate(&pic, angle);
+        assert!(flat.width() > pic.width());
+        assert!(skew(&flat).abs() < 0.18);
+        assert_eq!(skew(&RgbImage::from_pixel(250, 220, Rgb([255; 3]))), 0.);
+    }
+
+    #[test]
+    fn require_evidence_for_numbers() {
+        let mut l = row("M0 - FR 8:00");
+        vote(&mut l, &[row("MO - FR 8:00")]);
+        assert_eq!(l.words[0].text, "MO");
+        let mut l = row("M0 - FR 8:00");
+        vote(&mut l, &[]);
+        assert_eq!(l.words[0].text, "M0");
+        let mut l = row("A0 19,8O");
+        vote(&mut l, &[row("AO 19,80"), row("A0 19,80")]);
+        assert_eq!(l.text(), "A0 19,80");
+        let mut l = row("A0 12,40");
+        l.words[1].conf = 0.61;
+        let mut p = PageText { lines: vec![l], ..Default::default() };
+        let alt = PageText { lines: vec![row("AO 12,49")], ..Default::default() };
+        assert_eq!(fuse(&mut p, &alt), 0);
+        correct(&mut p, "A => XX\nA0 => A9\n12,4 => 10");
+        assert_eq!(p.lines[0].text(), "A9 12,40");
+    }
+
+    #[test]
+    fn filtered_variants_cannot_outvote_a_number() {
+        let mut line = row("Menge 17,50");
+        let filtered = vec![row("Menge 17,80"); 4];
+        check_strokes(&mut line, &[row("Menge 17,50")], &filtered);
+        assert_eq!(line.text(), "Menge 17,50");
+        assert!(line.words[1].check_number);
+        let mut weak = row("Betrag");
+        weak.words[0].conf = 0.68;
+        check_strokes(&mut weak, &[], &[row("Beitrag"), row("Beitrag")]);
+        assert_eq!(weak.text(), "Betrag");
+        check_strokes(&mut weak, &[row("Beitrag")], &[row("Beitrag"), row("Beitrag")]);
+        assert_eq!(weak.text(), "Beitrag");
+    }
+
+    #[test]
+    fn number_disputes_survive_high_mean_confidence() {
+        let mut line = row("Menge 17,50");
+        vote(&mut line, &[row("Menge 17,50"), row("Menge 17,80"), row("Menge 17,80")]);
+        assert!(line.words[1].check_number);
+        assert!(!line.words[0].check_number);
+        let mut p = PageText { lines: vec![line], ..Default::default() };
+        correct(&mut p, "17,50 => 17,80");
+        assert!(!p.lines[0].words[1].check_number);
+        let mut line = row("Menge 17,50");
+        vote(&mut line, &[row("Menge 17,50"), row("Menge 17,50"), row("Menge 17,80")]);
+        assert!(!line.words[1].check_number);
+    }
+
+    #[test]
+    fn prose_columns_only() {
+        let mut p = PageText { width: 250, lines: vec![row("links steht Text rechts auch Text"); 6], ..Default::default() };
+        reading_order(&mut p);
+        assert_eq!(p.lines.len(), 12);
+        assert_eq!(p.lines[5].text(), "links steht Text");
+        assert_eq!(p.lines[6].text(), "rechts auch Text");
+        p.lines = vec![row("Ware 2 neu Anzahl 2 kg"); 6];
+        reading_order(&mut p);
+        assert_eq!(p.lines.len(), 6);
+    }
+}

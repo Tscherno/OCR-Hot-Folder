@@ -1,0 +1,15 @@
+# Build output
+/target/
+
+# Data of a running service: tasks, settings, history, logs
+/data/
+/.env
+*.tmp
+
+# Settings of a single computer
+/.cargo/
+/build.cmd
+
+# Python
+__pycache__/
+/samples/

@@ -1,0 +1,8 @@
+# Only these are needed for the image.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!assets
+!models
+!LICENSE
