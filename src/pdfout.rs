@@ -30,6 +30,17 @@ fn picture_settings(size: PdfSize) -> (u8, f32) {
     }
 }
 
+/// Shades of grey in which coloured print keeps its contrast: light blue letters would nearly
+/// vanish by brightness alone. Yellow stays light, marked text must remain readable.
+fn grayscale(img: &RgbImage) -> image::GrayImage {
+    image::GrayImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b] = img.get_pixel(x, y).0.map(|v| v as f32);
+        let bright = 0.299 * r + 0.587 * g + 0.114 * b;
+        let colour = ((r.max(g).max(b) - r.min(g).min(b) - 16.) / 48.).clamp(0., 1.);
+        image::Luma([(bright + (r.min(g) - bright).min(0.) * 0.5 * colour).round() as u8])
+    })
+}
+
 /// WinAnsi code of a character, if it has one (used to look up its Helvetica width).
 fn winansi(c: char) -> Option<u8> {
     Some(match c {
@@ -467,7 +478,7 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<Encod
     if o.size == PdfSize::Lossless {
         let grey;
         let raw = if o.grayscale {
-            grey = imageops::grayscale(picture);
+            grey = grayscale(picture);
             grey.as_raw()
         } else {
             picture.as_raw()
@@ -489,14 +500,18 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<Encod
         crate::cleanup::filter_background_texture(&mut page);
     }
     // After the colour channels are aligned: fringes would become grey shadows.
+    let mut plain = None;
     if to_gray {
-        page = image::DynamicImage::ImageLuma8(imageops::grayscale(&page)).to_rgb8();
+        plain = (o.size == PdfSize::Small).then(|| image::DynamicImage::ImageLuma8(imageops::grayscale(&page)).to_rgb8());
+        page = image::DynamicImage::ImageLuma8(grayscale(&page)).to_rgb8();
     }
+    // What is text is decided by brightness alone, or the words on a marker would drown in it.
+    let look = plain.as_ref().unwrap_or(&page);
     // Small: text as a sharp 1-bit layer over a strongly reduced background picture.
     let mut layers = None;
     let mut page_dpi = dpi;
-    if o.size == PdfSize::Small && (keep_gray || !ocr::is_bilevel(&page)) && !crate::quality::photo(&page) {
-        let (background, background_dpi, mask, w, h, color) = mrc_layers(&page, dpi);
+    if o.size == PdfSize::Small && (keep_gray || !ocr::is_bilevel(look)) && !crate::quality::photo(look) {
+        let (background, background_dpi, mask, w, h, color) = mrc_layers(look, &page, dpi);
         (page, page_dpi, layers) = (background, background_dpi, Some((mask, w, h, color)));
     }
     if page_dpi > cap_dpi * 1.05 {
@@ -799,8 +814,8 @@ fn picture_parts(img: &RgbImage, g: &image::GrayImage, dpi: f32, thr: u8) -> Vec
 
 /// Split a page into a reduced background (text removed) with its resolution, and a 1-bit
 /// text mask (at most 300 dpi) with the mean text colour. Pictures and coloured print stay
-/// in the background.
-fn mrc_layers(img: &RgbImage, dpi: f32) -> (RgbImage, f32, Vec<u8>, u32, u32, [f32; 3]) {
+/// in the background. `img` decides what is text, `shown` (as large) is what gets saved.
+fn mrc_layers(img: &RgbImage, shown: &RgbImage, dpi: f32) -> (RgbImage, f32, Vec<u8>, u32, u32, [f32; 3]) {
     let mut g = imageops::grayscale(img);
     let thr = ocr::otsu(&g).saturating_add(1).min(160);
     let mut kept = 0;
@@ -825,11 +840,11 @@ fn mrc_layers(img: &RgbImage, dpi: f32) -> (RgbImage, f32, Vec<u8>, u32, u32, [f
         }
     }
     // Background: text pixels painted with the paper colour, then reduced to 100 dpi.
-    let mut bg = img.clone();
+    let mut bg = shown.clone();
     let (mut sum, mut n) = ([0f64; 3], 0f64);
     for (x, y, p) in g.enumerate_pixels() {
         if p.0[0] < thr {
-            let c = img.get_pixel(x, y).0;
+            let c = shown.get_pixel(x, y).0;
             for k in 0..3 {
                 sum[k] += c[k] as f64;
             }
@@ -880,6 +895,36 @@ mod tests {
 
     fn sized(size: PdfSize) -> PdfOptions {
         PdfOptions { size, ..Default::default() }
+    }
+
+    #[test]
+    fn coloured_print_stays_readable_in_grey() {
+        let grey = |c: [u8; 3]| grayscale(&RgbImage::from_pixel(1, 1, image::Rgb(c))).get_pixel(0, 0)[0];
+        for v in [0, 90, 255] {
+            assert_eq!(grey([v; 3]), v);
+        }
+        assert_eq!(grey([250, 248, 240]), 248, "paper stays as bright as it is");
+        assert!(grey([120, 210, 240]) < 160, "light blue letters");
+        assert!(grey([255, 240, 90]) > 220, "yellow marker");
+        assert!(grey([40, 55, 140]) < 60 && grey([200, 40, 40]) < 90);
+    }
+
+    /// In a small grey PDF the words on a highlighter mark stay apart from the mark.
+    #[test]
+    fn marked_words_do_not_drown_in_the_mark() {
+        for mark in [[110, 200, 235], [110, 230, 110], [250, 130, 180]] {
+            let page = RgbImage::from_fn(1200, 1600, |x, y| {
+                let letter = (100..1100).contains(&x) && (100..1500).contains(&y) && y % 50 < 26 && x % 14 < 4;
+                image::Rgb(if letter { [25; 3] } else if (300..340).contains(&y) && (200..700).contains(&x) { mark } else { [255; 3] })
+            });
+            let e = encode_page(&page, 300., &PdfOptions { grayscale: true, ..sized(PdfSize::Small) }).unwrap();
+            let (mask, w, h, _) = e.layers.unwrap();
+            assert_eq!((w, h), (1200, 1600));
+            let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&mask).unwrap();
+            let text = |x: u32, y: u32| raw[(y * w.div_ceil(8) + x / 8) as usize] & (0x80 >> (x % 8)) == 0;
+            let dark = (302..324).flat_map(|y| (210..690).map(move |x| (x, y))).filter(|(x, y)| text(*x, *y)).count();
+            assert!((22 * 480 / 5..22 * 480 / 2).contains(&dark), "{mark:?}: {dark}");
+        }
     }
 
     fn black_and_white(img: &RgbImage) -> RgbImage {

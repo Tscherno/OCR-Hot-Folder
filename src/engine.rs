@@ -79,6 +79,10 @@ const RETRY_BELOW: f32 = 88.0;
 struct Page {
     img: RgbImage,
     dpi: f32,
+    /// The resolution was told by the file and not guessed.
+    measured: bool,
+    /// Size of the sheet in inches where it is not that of the picture: half of a double page.
+    sheet: Option<(f32, f32)>,
     /// Its own text, if the page was made on a computer.
     text: Option<String>,
     /// Number in the source, "3a" and "3b" for the halves of a double page.
@@ -95,14 +99,14 @@ struct Sheet {
 }
 
 /// The resolution of a picture: as the file says, if that makes a sensible sheet of paper.
-/// Programs that know nothing write 72 or 96. Otherwise assume an A4 or Letter page.
-fn picture_dpi(w: u32, h: u32, stored: Option<f32>) -> f32 {
+/// Programs that know nothing write 72 or 96. Otherwise (false) assume an A4 or Letter page.
+fn picture_dpi(w: u32, h: u32, stored: Option<f32>) -> (f32, bool) {
     let short = w.min(h) as f32;
     if let Some(dpi) = stored.filter(|d| (100.0..=1300.0).contains(d) && (1.5..=17.0).contains(&(short / d))) {
-        return dpi;
+        return (dpi, true);
     }
     let dpi = short / 8.27;
-    if (60.0..=1200.0).contains(&dpi) { dpi } else { 300.0 }
+    (if (60.0..=1200.0).contains(&dpi) { dpi } else { 300.0 }, false)
 }
 
 /// Resolution in the resolution tags of a TIFF file or of the EXIF part of a photo.
@@ -195,8 +199,8 @@ fn scaled(img: &RgbImage, s: f32, filter: imageops::FilterType) -> RgbImage {
 }
 
 /// The pictures in an image file (several in a multi-page TIFF), one at a time: `f` gets
-/// each one with its resolution and returns false to stop.
-fn each_picture(path: &Path, mut f: impl FnMut(RgbImage, f32) -> bool) -> Result<(), String> {
+/// each one with its resolution and whether the file told it, and returns false to stop.
+fn each_picture(path: &Path, mut f: impl FnMut(RgbImage, f32, bool) -> bool) -> Result<(), String> {
     use image::{metadata::Orientation, ImageDecoder, ImageFormat};
     let failed = |e: image::ImageError| tr!("the picture cannot be read: {e}", "das Bild kann nicht gelesen werden: {e}");
     let reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
@@ -213,8 +217,8 @@ fn each_picture(path: &Path, mut f: impl FnMut(RgbImage, f32) -> bool) -> Result
     let mut img = DynamicImage::from_decoder(decoder).map_err(failed)?;
     img.apply_orientation(orientation);
     let mut f = |img: RgbImage, stored: Option<f32>| {
-        let dpi = picture_dpi(img.width(), img.height(), stored);
-        f(img, dpi)
+        let (dpi, measured) = picture_dpi(img.width(), img.height(), stored);
+        f(img, dpi, measured)
     };
     if format != Some(ImageFormat::Tiff) {
         f(on_white(img), stored_dpi(path));
@@ -406,7 +410,15 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
     let on_side = p.split_spreads && turn_upright(&mut page, models, |a| a % 180 == 90, p.page != PageImage::Original);
     let (w, h) = page.img.dimensions();
     let wide = p.split_spreads && w as f32 > h as f32 * 1.25 && !(on_side && p.page == PageImage::Original);
-    let cut = if wide { gutter(&page.img) } else { None };
+    let mut cut = if wide { gutter(&page.img) } else { None };
+    if cut.is_some() && p.page == PageImage::Clean {
+        // Without the lid of the scanner around it half of the picture is a page of the book.
+        let book = crop_page_edges(page.img.clone());
+        if let Some(c) = gutter(&book) {
+            (page.img, cut) = (book, Some(c));
+        }
+    }
+    let (w, h) = page.img.dimensions();
     if wide && cut.is_none() {
         page.notes.push(tr!("not split, print runs across the middle", "nicht geteilt, in der Mitte steht Druck"));
     }
@@ -415,6 +427,8 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
             .map(|(side, x, width)| Page {
                 img: imageops::crop_imm(&page.img, x, 0, width, h).to_image(),
                 dpi: page.dpi,
+                measured: page.measured,
+                sheet: Some((w as f32 / 2. / page.dpi, h as f32 / page.dpi)),
                 text: None,
                 label: format!("{}{side}", page.label),
                 notes: page.notes.clone(),
@@ -434,11 +448,20 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
         });
     }
     for pg in &mut pages {
-        if p.page != PageImage::Original {
-            straighten(pg, p, models);
+        if p.page == PageImage::Original {
+            continue;
         }
+        let paper = straighten(pg, p, models);
         if p.page == PageImage::Clean {
             clean(pg, p);
+        }
+        if let Some(paper) = paper {
+            let img = std::mem::take(&mut pg.img);
+            pg.img = if pg.sheet.is_some() {
+                quality::resize_paper(img, &mut pg.dpi, quality::usual_sheet(paper).unwrap_or(paper))
+            } else {
+                quality::fit_paper(img, &mut pg.dpi, paper)
+            };
         }
     }
     pages
@@ -450,11 +473,17 @@ fn blank_note(label: &str) -> String {
 
 /// Flatten, turn upright, straighten, raise a low resolution. With `PageImage::Clean` the
 /// paper is evened out first, while scanner streaks still run exactly up and down.
-fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) {
+/// Gives the size of the sheet in inches, which the page is to keep; None for a picture.
+fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) -> Option<(f32, f32)> {
+    let size = |pg: &Page| (pg.img.width() as f32 / pg.dpi, pg.img.height() as f32 / pg.dpi);
+    let scanned = size(pg);
     let sheet = p.flatten.then(|| crate::perspective::rectify(&pg.img)).flatten();
     let cut_out = sheet.is_some();
-    if let Some(flat) = sheet {
-        pg.img = flat;
+    if let Some((flat, tilt)) = sheet {
+        (pg.img, pg.sheet) = (flat, None);
+        if !pg.measured || !quality::from_scanner(scanned, size(pg), tilt) {
+            pg.dpi = quality::photo_dpi(pg.img.width(), pg.img.height()).unwrap_or(pg.dpi);
+        }
         pg.notes.push(tr!("sheet cut out and perspective corrected", "Blatt ausgeschnitten und Perspektive korrigiert"));
     }
     let scan = !quality::photo(&pg.img);
@@ -470,18 +499,25 @@ fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) {
         if scan {
             quality::level(&mut pg.img, pg.dpi);
             if p.dust {
-                cleanup::remove_specks(&mut pg.img, dust_size(pg.dpi));
+                cleanup::remove_specks(&mut pg.img, dust_size(pg.dpi), pg.dpi);
             }
         }
     }
-    if scan {
-        turn_upright(pg, models, |a| a != 0, true);
-    }
-    if p.flatten {
-        unwarp(pg, models);
+    // A narrow dark rim belongs to the scanner, behind a wide one the sheet was smaller.
+    let mut paper = pg.sheet.unwrap_or(size(pg));
+    if pg.sheet.is_none() && !cut_out && paper.0 > scanned.0 * 0.96 && paper.1 > scanned.1 * 0.96 {
+        paper = scanned;
     }
     if !scan {
-        return;
+        if p.flatten {
+            unwarp(pg, models, false);
+        }
+        // Coloured paper looks like a photo here. A real one has the size of no usual sheet.
+        return (cut_out || pg.sheet.is_some() || quality::usual_sheet(paper).is_some()).then_some(paper);
+    }
+    let (w, h) = pg.img.dimensions();
+    if turn_upright(pg, models, |a| a != 0, true) && w != h && pg.img.dimensions() == (h, w) {
+        paper = (paper.1, paper.0);
     }
     if let Some((flat, ..)) = quality::straighten_receipt(&pg.img) {
         pg.img = flat;
@@ -493,6 +529,10 @@ fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) {
             let a = a.abs();
             pg.notes.push(tr!("straightened by {a:.1}°", "um {a:.1}° begradigt"));
         }
+        // Only now: next to a slanting page every bent one looks straighter.
+        if p.flatten && quality::line_bend(&pg.img, pg.dpi).is_none_or(|b| b > BENT) {
+            unwarp(pg, models, true);
+        }
     }
     // Snippets are read better as they are.
     let snippet = pg.img.width() > pg.img.height().saturating_mul(2);
@@ -501,14 +541,21 @@ fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) {
         pg.img = scaled(&pg.img, target / pg.dpi, imageops::FilterType::CatmullRom);
         pg.dpi = target;
     }
+    Some(paper)
 }
+
+/// From this bend of the lines (mm) on flattening a scanned page is tried. The model itself
+/// leaves waves of 0.1 to 0.3 mm. Flat scans measure up to 0.16, with rare outliers.
+const BENT: f32 = 0.3;
 
 fn dust_size(dpi: f32) -> u32 {
     (dpi / 90.).round().clamp(1., 4.) as u32
 }
 
 /// Curved lines (book pages) and perspective (photos): the document unwarping model.
-fn unwarp(pg: &mut Page, models: &ocr::Models) {
+/// The model bends straight lines a little, so it must be worth it. `scan`: the page has been
+/// straightened already.
+fn unwarp(pg: &mut Page, models: &ocr::Models, scan: bool) {
     let (w, h) = pg.img.dimensions();
     let s = (3600.0 / w.max(h) as f32).min(1.0);
     let small = if s < 1.0 { scaled(&pg.img, s, imageops::FilterType::Triangle) } else { pg.img.clone() };
@@ -516,15 +563,46 @@ fn unwarp(pg: &mut Page, models: &ocr::Models) {
     let pad = (small.width().max(small.height()) as f32 * 0.04) as u32;
     let mut input = RgbImage::from_pixel(small.width() + 2 * pad, small.height() + 2 * pad, image::Rgb([255; 3]));
     imageops::overlay(&mut input, &small, pad as i64, pad as i64);
-    let Some(flat) = models.unwarp(&input) else {
+    let Some(mut flat) = models.unwarp(&input) else {
         pg.notes.push(tr!("not flattened, the model uvdoc.onnx is missing", "nicht geglättet, das Modell uvdoc.onnx fehlt"));
         return;
     };
     // Kept only if the lines really run straighter than before and nothing got lost.
     let (old, new) = (layout::ink_ratio(&input), layout::ink_ratio(&flat));
     let complete = new >= old * 0.78 && new <= old * 1.65 && old > 0.0005;
-    if complete && ocr::line_straightness(&flat) > ocr::line_straightness(&pg.img) * 1.03 {
-        pg.dpi *= flat.width() as f32 / input.width() as f32 * s;
+    if !complete {
+        return;
+    }
+    let mut dpi = pg.dpi * flat.width() as f32 / input.width() as f32 * s;
+    if scan {
+        let a = quality::skew(&flat);
+        if a.abs() >= 0.09 {
+            flat = quality::rotate(&flat, a);
+        }
+        // The model takes the margin for something around the sheet and enlarges the print.
+        // Compared at 100 dpi, where the noise of a scan is no print.
+        let area = |img: &RgbImage, dpi: f32| {
+            let [x0, y0, x1, y1] = quality::print_box(&scaled(img, 100. / dpi, imageops::FilterType::Triangle), 100.);
+            (x1 - x0) as f32 * (y1 - y0) as f32
+        };
+        let grown = (area(&flat, dpi) / area(&pg.img, pg.dpi)).sqrt();
+        if (1.0..=1.35).contains(&grown) {
+            dpi *= grown;
+        }
+    }
+    // Without the white border the page has its old size again.
+    flat = quality::resize_paper(flat, &mut dpi, (w as f32 / pg.dpi, h as f32 / pg.dpi));
+    if scan {
+        let bends = quality::line_bend(&flat, dpi).zip(quality::line_bend(&pg.img, pg.dpi));
+        if bends.is_some_and(|(new, old)| new > 0.6 * old) {
+            return;
+        }
+    }
+    // Measured on straightened scans: flat ones get worse (0.7 to 0.97 of the straightness),
+    // bent ones better (1.1 to 1.6). In between the page stays as it is.
+    let gain = if scan { 1.08 } else { 1.03 };
+    if ocr::line_straightness(&flat) > ocr::line_straightness(&pg.img) * gain {
+        pg.dpi = dpi;
         pg.img = flat;
         pg.notes.push(tr!("curved lines flattened", "gewölbte Zeilen geglättet"));
     }
@@ -549,7 +627,7 @@ fn clean(pg: &mut Page, p: &Processing) {
         pg.notes.push(tr!("image noise reduced", "Bildrauschen verringert"));
     }
     if p.dust {
-        cleanup::remove_specks(&mut pg.img, 4);
+        cleanup::remove_specks(&mut pg.img, 4, pg.dpi);
     }
     // What is left of folds, holes, sheet edges and dust once the paper is white.
     if !quality::photo(&pg.img) {
@@ -569,7 +647,7 @@ fn reading_copy<'a>(pg: &'a Page, p: &Processing) -> Cow<'a, RgbImage> {
         let c = img.to_mut();
         cleanup::repair_scan_lines(c, "both", 50);
         quality::level(c, pg.dpi);
-        cleanup::remove_specks(c, dust_size(pg.dpi));
+        cleanup::remove_specks(c, dust_size(pg.dpi), pg.dpi);
         if ocr::noise_level(c) > 5.0 {
             ocr::whiten_background(c);
             *c = ocr::median3(c);
@@ -833,16 +911,16 @@ impl<'a> Reader<'a> {
             let n = pdf.len() as f32;
             pdf.each_page(DPI, |i, img, dpi| {
                 self.done = from + share * i as f32 / n;
-                self.page(img, dpi, pdf.text(i).map(str::to_string))
+                self.page(img, dpi, true, pdf.text(i).map(str::to_string))
             })?;
             return Ok(());
         }
-        each_picture(&f.path, |mut img, mut dpi| {
+        each_picture(&f.path, |mut img, mut dpi, measured| {
             if dpi > DPI * 1.15 {
                 img = scaled(&img, DPI / dpi, imageops::FilterType::Triangle);
                 dpi = DPI;
             }
-            self.page(img, dpi, None)
+            self.page(img, dpi, measured, None)
         })
     }
 
@@ -851,7 +929,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A page as loaded. False: no more pages, please.
-    fn page(&mut self, img: RgbImage, dpi: f32, text: Option<String>) -> bool {
+    fn page(&mut self, img: RgbImage, dpi: f32, measured: bool, text: Option<String>) -> bool {
         if self.stopped() {
             return false;
         }
@@ -860,7 +938,7 @@ impl<'a> Reader<'a> {
         if self.preview {
             self.before = thumbnail(&img);
         }
-        let page = Page { img, dpi, text, label: self.loaded.to_string(), notes: vec![] };
+        let page = Page { img, dpi, measured, sheet: None, text, label: self.loaded.to_string(), notes: vec![] };
         let pages = if page.text.is_some() {
             vec![page]
         } else {
@@ -1230,6 +1308,62 @@ mod tests {
         assert!((120..500).all(|y| (0..700).all(|x| page.get_pixel(x, y) == before.get_pixel(x, y))), "orange bar and print");
     }
 
+    fn scan(img: RgbImage, dpi: f32) -> Page {
+        Page { img, dpi, measured: true, sheet: None, text: None, label: "1".into(), notes: vec![] }
+    }
+
+    /// The sheet keeps its size wherever the picture tells it.
+    #[test]
+    fn pages_come_out_as_large_as_the_sheet() {
+        let models = ocr::models().unwrap();
+        let mm = |p: &Page| [p.img.width(), p.img.height()].map(|v| (v as f32 / p.dpi * 25.4).round());
+        let print = quality::tests::printed_page(|_| 0.);
+        let p = Processing { flatten: true, page: PageImage::Clean, ..Default::default() };
+        // A5 on a scanner with a dark lid; the same as a photo, whose size nobody knows.
+        let mut dark = RgbImage::from_pixel(1240, 1754, image::Rgb([40; 3]));
+        imageops::replace(&mut dark, &scaled(&print, 0.7058, imageops::FilterType::Triangle), 180, 250);
+        for (measured, size) in [(true, [148., 210.]), (false, [210., 297.])] {
+            let page = Page { measured, ..scan(dark.clone(), 150.) };
+            let page = prepare(page, &p, &models, &mut vec![]).remove(0);
+            assert!(page.notes.iter().any(|n| n.starts_with("sheet cut out")), "{:?}", page.notes);
+            assert_eq!(mm(&page), size);
+        }
+        // Yellow paper with the dark rim of the scanner.
+        let yellow = RgbImage::from_fn(1240, 1754, |x, y| {
+            let ink = print.get_pixel(x, y)[0] < 128;
+            image::Rgb(if x < 29 || y >= 1725 { [20; 3] } else if ink { [30; 3] } else { [250, 235, 140] })
+        });
+        let page = prepare(scan(yellow, 150.), &Processing::default(), &models, &mut vec![]).remove(0);
+        assert_eq!(mm(&page), [210., 297.]);
+        // An open book in the corner of the glass: both pages are alike, under a light lid and
+        // under a dark one, where the size of the book shows.
+        for (lid, size) in [(250, [148., 210.]), (25, [140., 200.])] {
+            let book = RgbImage::from_fn(1754, 1240, |x, y| {
+                let row = (80..1050).contains(&y) && print.get_pixel(x % 1000 + 120, y + 50)[0] < 128;
+                let ink = row && ((60..620).contains(&x) || (890..1450).contains(&x));
+                image::Rgb([if x >= 1654 || y >= 1181 { lid } else if ink { 30 } else { 250 }; 3])
+            });
+            let pages = prepare(scan(book, 150.), &Processing { split_spreads: true, ..Default::default() }, &models, &mut vec![]);
+            assert_eq!(pages.iter().map(mm).collect::<Vec<_>>(), [size; 2], "lid {lid}");
+        }
+    }
+
+    /// Lines of a flat scan that lies a little askew are straightened, never bent by the model
+    /// for photos, and the page stays A4.
+    #[test]
+    fn flat_scans_are_not_flattened() {
+        let models = ocr::models().unwrap();
+        let p = Processing { flatten: true, page: PageImage::Clean, ..Default::default() };
+        for angle in [1.0, -0.6] {
+            let img = ocr::rotate_small(&quality::tests::printed_page(|_| 0.), angle);
+            let page = prepare(scan(img, 150.), &p, &models, &mut vec![]).remove(0);
+            assert!(page.notes.iter().any(|n| n.starts_with("straightened by")), "{:?}", page.notes);
+            assert!(!page.notes.iter().any(|n| n.contains("flattened")), "{:?}", page.notes);
+            assert!(quality::line_bend(&page.img, page.dpi).unwrap() < 0.15 && quality::skew(&page.img).abs() < 0.15);
+            assert_eq!(page.img.dimensions(), (2480, 3508));
+        }
+    }
+
     #[test]
     fn only_scanner_borders_are_cropped() {
         let page = |c: u8| RgbImage::from_pixel(600, 800, image::Rgb([c; 3]));
@@ -1247,9 +1381,9 @@ mod tests {
 
     #[test]
     fn resolution_and_transparency_of_pictures() {
-        assert_eq!(picture_dpi(3508, 4961, Some(300.0)), 300.0, "A3");
-        assert!((picture_dpi(2480, 3508, Some(72.0)) - 300.0).abs() < 1.0);
-        assert!((picture_dpi(8000, 6000, Some(300.0)) - 725.5).abs() < 1.0, "a photo is no poster");
+        assert_eq!(picture_dpi(3508, 4961, Some(300.0)), (300.0, true), "A3");
+        assert!((picture_dpi(2480, 3508, Some(72.0)).0 - 300.0).abs() < 1.0);
+        assert!((picture_dpi(8000, 6000, Some(300.0)).0 - 725.5).abs() < 1.0, "a photo is no poster");
         let exif = |little: bool| {
             let int = |v: u32, n: usize| if little { v.to_le_bytes()[..n].to_vec() } else { v.to_be_bytes()[4 - n..].to_vec() };
             let mut d = if little { b"II".to_vec() } else { b"MM".to_vec() };

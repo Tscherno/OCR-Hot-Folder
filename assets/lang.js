@@ -154,7 +154,7 @@ const GERMAN = {
   "Books, photos, corrections and more": "Bücher, Fotos, Korrekturen und mehr",
   "Clean up removes": "Beim Säubern verschwinden",
   "Flatten photographed pages": "Fotografierte Seiten glätten",
-  "For photos of paper and curved book pages. Takes longer.": "Für Fotos von Papier und gewölbte Buchseiten. Dauert länger.",
+  "For photos of paper and curved book pages. Flat scans stay as they are. Takes longer.": "Für fotografiertes Papier und gewölbte Buchseiten. Flache Scans bleiben, wie sie sind. Dauert länger.",
   "Split double pages": "Doppelseiten teilen",
   "Two facing pages of a book become two pages.": "Aus zwei gegenüberliegenden Buchseiten werden zwei Seiten.",
   "Put barcodes and QR codes into the text": "Barcodes und QR-Codes in den Text übernehmen",

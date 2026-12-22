@@ -1,7 +1,7 @@
 """Sends the scans drawn by samples.py to a running service and compares the text.
 
     python tests/samples.py FOLDER
-    python tests/check_samples.py FOLDER http://127.0.0.1:8080 [--fast] [--least 97] [--keep OUTPUT_FOLDER]
+    python tests/check_samples.py FOLDER http://127.0.0.1:8080 [--fast] [--flatten] [--least 97] [--keep OUTPUT_FOLDER]
 
 The password of the service is read from HF_PASSWORD. Only the standard library is needed."""
 import argparse
@@ -22,12 +22,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument("folder", type=Path)
 parser.add_argument("service")
 parser.add_argument("--fast", action="store_true", help="use the fast reading")
+parser.add_argument("--flatten", action="store_true", help="flatten all pages, not only photos: flat scans must stay as they are")
 parser.add_argument("--least", type=float, default=97, help="smallest share of words found, in percent")
 parser.add_argument("--keep", type=Path, help="save the results here")
 parser.add_argument("--only", default="", help="only files whose name contains this")
 args = parser.parse_args()
 service = args.service.rstrip("/")
 cookie = ""
+OTHER_SHEETS = ("open book", "receipt", "french", "polish")
 
 
 def ask(method, path, body=None):
@@ -61,7 +63,7 @@ found_all = known_all = seconds = page_count = 0
 faults = []
 try:
     for scan in sorted(p for p in args.folder.iterdir() if p.suffix != ".txt" and args.only in p.name):
-        task["processing"]["flatten"] = "photo" in scan.name
+        task["processing"]["flatten"] = args.flatten or "photo" in scan.name or "bent" in scan.name
         task["processing"]["languages"] = ["fra"] if "french" in scan.name else ["pol"] if "polish" in scan.name else ["deu", "eng"]
         ask("PUT", f"/api/tasks/{task['id']}", task)
         job = ask("POST", f"/api/process?name={quote(scan.name)}&task={task['id']}", scan.read_bytes())
@@ -85,6 +87,11 @@ try:
         kind = {name.rsplit(".", 1)[1]: data for name, data in files.items()}
         if not kind["pdf"].startswith(b"%PDF-") or b"%%EOF" not in kind["pdf"][-64:]:
             faults.append(f"{scan.name}: the PDF is damaged")
+        sheets = {tuple(round(float(v) / 72 * 25.4) for v in box.split()[2:]) for box in re.findall(rb"/MediaBox\s*\[([^\]]+)\]", kind["pdf"])}
+        if not any(other in scan.name for other in OTHER_SHEETS) and sheets != {(210, 297)}:
+            faults.append(f"{scan.name}: the pages are not A4 but {sheets}")
+        if ("bent" in scan.name) != any("curved lines" in line or "gewölbte Zeilen" in line for line in job["log"]) and "photo" not in scan.name:
+            faults.append(f"{scan.name}: {'not flattened' if 'bent' in scan.name else 'a flat page was bent'}")
         document = zipfile.ZipFile(io.BytesIO(kind["docx"])).read("word/document.xml").decode()
         known, text = words(reference.read_text(encoding="utf-8")), kind["txt"].decode("utf-8-sig")
         for name, other in (("docx", re.sub("<[^>]+>", " ", document)), ("html", re.sub("<[^>]+>", " ", kind["html"].decode()))):

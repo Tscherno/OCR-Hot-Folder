@@ -269,11 +269,33 @@ fn cubic(img: &RgbImage, x: u32, y: u32, fx: f64, fy: f64) -> Rgb<u8> {
     Rgb(std::array::from_fn(|k| (sum[k].round() as u8).clamp(lo[k], hi[k])))
 }
 
-pub fn rectify(img: &RgbImage) -> Option<RgbImage> {
+/// Height by width of the sheet with these corners (clockwise from the top left), as it is and
+/// not as it looks when the camera is tilted, and how much nearer one side is than the other. After Zhang and He, "Whiteboard scanning"; the
+/// focal length is that of a usual phone, which is near enough: up to 20 degrees of tilt the
+/// result is off by less than 4 %.
+fn proportions([a, b, c, d]: [Point; 4], (w, h): (u32, u32)) -> Option<(f64, f64)> {
+    let (cx, cy, f) = (w as f64 / 2., h as f64 / 2., 0.75 * w.max(h) as f64);
+    let [a, b, c, d] = [a, b, c, d].map(|p| [(p.0 - cx) / f, (p.1 - cy) / f, 1.]);
+    let volume = |p: [f64; 3], q: [f64; 3], r: [f64; 3]| (p[1] * q[2] - p[2] * q[1]) * r[0] + (p[2] * q[0] - p[0] * q[2]) * r[1] + (p[0] * q[1] - p[1] * q[0]) * r[2];
+    let (across, down) = (volume(a, c, d) / volume(b, c, d), volume(a, c, b) / volume(d, c, b));
+    let length = |p: [f64; 3], k: f64| (0..3).map(|i| (k * p[i] - a[i]).powi(2)).sum::<f64>().sqrt();
+    let r = length(d, down) / length(b, across);
+    r.is_finite().then(|| (r, (across - 1.).abs().max((down - 1.).abs())))
+}
+
+/// Cut the sheet out of the picture and show it from straight above. Also gives how much nearer
+/// to the camera one side was than the other: from about 0.08 it was no scanner.
+pub fn rectify(img: &RgbImage) -> Option<(RgbImage, f64)> {
     let [a, b, c, d] = corners(&imageops::grayscale(img)).or_else(|| photo_corners(img))?;
     let dist = |a: Point, b: Point| (a.0 - b.0).hypot(a.1 - b.1);
-    let width = dist(a, b).max(dist(c, d)).round() as u32 + 1;
-    let height = dist(a, d).max(dist(b, c)).round() as u32 + 1;
+    let (mut width, mut height) = (dist(a, b).max(dist(c, d)), dist(a, d).max(dist(b, c)));
+    // The side that was foreshortened is stretched, the other one keeps its pixels.
+    let seen = proportions([a, b, c, d], img.dimensions()).filter(|(r, _)| (0.6..=1.7).contains(&(r * width / height)));
+    if let Some((r, _)) = seen {
+        height = height.max(width * r);
+        width = width.max(height / r);
+    }
+    let (width, height) = (width.round() as u32 + 1, height.round() as u32 + 1);
     // Inverse mapping from the unit square into the measured quadrilateral.
     let (dx, dy) = (a.0 - b.0 + c.0 - d.0, a.1 - b.1 + c.1 - d.1);
     let (u, v) = (b.0 - c.0, b.1 - c.1);
@@ -289,7 +311,7 @@ pub fn rectify(img: &RgbImage) -> Option<RgbImage> {
     }
     let project =
         |x: f64, y: f64, z: f64, i: f64, j: f64| (x + ((1. + g) * y - x) * i + ((1. + h) * z - x) * j) / (1. + g * i + h * j);
-    Some(RgbImage::from_fn(width, height, |x, y| {
+    let flat = RgbImage::from_fn(width, height, |x, y| {
         let (i, j) = (x as f64 / (width - 1) as f64, y as f64 / (height - 1) as f64);
         let x = project(a.0, b.0, d.0, i, j).clamp(0., img.width() as f64 - 1.);
         let y = project(a.1, b.1, d.1, i, j).clamp(0., img.height() as f64 - 1.);
@@ -303,12 +325,31 @@ pub fn rectify(img: &RgbImage) -> Option<RgbImage> {
             let row = |k| img.get_pixel(x0, k)[ch] as f64 * (1. - fx) + img.get_pixel(x1, k)[ch] as f64 * fx;
             (row(y0) * (1. - fy) + row(y1) * fy).round() as u8
         }))
-    }))
+    });
+    Some((flat, seen.map_or(0., |(_, tilt)| tilt)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sheet of 210 x 297 before a camera tilted by these angles, with this focal length.
+    #[test]
+    fn tilted_sheets_keep_their_proportions() {
+        for (pitch, yaw, focal) in [(0., 0., 0.75), (10., 0., 0.75), (20., 0., 0.65), (20., 0., 0.9), (0., 20., 0.9), (15., -15., 0.65), (25., 10., 0.75)] {
+            let (sp, cp) = f64::to_radians(pitch).sin_cos();
+            let (sy, cy) = f64::to_radians(yaw).sin_cos();
+            let corner = |x: f64, y: f64| {
+                let (y, z) = (y * cp, y * sp);
+                let (x, z) = (x * cy + z * sy, z * cy - x * sy + 1.25 * 297. * focal);
+                (1500. + x / z * focal * 4000., 2000. + y / z * focal * 4000.)
+            };
+            let r = proportions([corner(-105., -148.5), corner(105., -148.5), corner(105., 148.5), corner(-105., 148.5)], (3000, 4000)).unwrap();
+            assert!((r.0 / 1.4143 - 1.).abs() < 0.04, "{pitch} {yaw} {focal}: {r:?}");
+            assert_eq!(r.1 > 0.03, (pitch, yaw) != (0., 0.), "{pitch} {yaw}: {r:?}");
+        }
+    }
+
     #[test]
     fn small_receipt_on_light_wood() {
         let mut pic = RgbImage::from_pixel(620, 850, Rgb([220, 181, 125]));
@@ -318,7 +359,7 @@ mod tests {
                 pic.put_pixel(x, y, if ink { Rgb([32; 3]) } else { Rgb([208, 208, 204]) });
             }
         }
-        let flat = rectify(&pic).unwrap();
+        let flat = rectify(&pic).unwrap().0;
         assert!((287..300).contains(&flat.width()) && (447..456).contains(&flat.height()), "{:?}", flat.dimensions());
         assert!(flat.pixels().filter(|p| p[0] < 90).count() > 6000);
         let clipped = imageops::crop_imm(&pic, 180, 0, 440, 850).to_image();
@@ -339,7 +380,7 @@ mod tests {
                 Rgb([248; 3])
             }
         });
-        let result = rectify(&pic).unwrap();
+        let result = rectify(&pic).unwrap().0;
         assert!(result.width() > 540 && result.height() > 680);
         assert!(result.pixels().filter(|p| p[2] < 100).count() < 1500);
         for y in 120..610 {

@@ -3,6 +3,7 @@
 Next to every scan lies a .txt file with the words it shows. check_samples.py sends the scans
 to a running service and compares. All names, addresses and numbers are made up."""
 import io
+import math
 import random
 import sys
 from pathlib import Path
@@ -179,7 +180,6 @@ save("12 filed.jpg", page, LETTER, quality=90)
 
 # A photo: seen at an angle, on a desk, with a shadow.
 sheet = scanned(letter, noise=4)
-desk = Image.new("RGB", (2600, 3700), (92, 74, 58))
 
 
 def perspective(source, target):
@@ -198,13 +198,32 @@ def perspective(source, target):
     return [row[8] for row in rows]
 
 
-target = [(330, 260), (2290, 340), (2430, 3480), (180, 3380)]
-way = perspective([(0, 0), (2480, 0), (2480, 3508), (0, 3508)], target)
-seen = sheet.transform(desk.size, Image.Transform.PERSPECTIVE, way, Image.Resampling.BICUBIC)
-mask = Image.new("L", A4, 255).transform(desk.size, Image.Transform.PERSPECTIVE, way)
-desk.paste(seen, mask=mask)
-shadow = Image.linear_gradient("L").rotate(90).resize(desk.size).point(lambda v: 130 + v // 2).convert("RGB")
-save("13 photo.jpg", ImageChops.multiply(desk, shadow), LETTER, quality=88)
+def photo(pitch, yaw, roll, size=(2700, 3600)):
+    """The sheet on a desk before a phone that is tilted by these angles in degrees."""
+    pitch, yaw, roll = (math.radians(v) for v in (pitch, yaw, roll))
+    target = []
+    for x, y in ((-105, -148.5), (105, -148.5), (105, 148.5), (-105, 148.5)):
+        y, z = y * math.cos(pitch), y * math.sin(pitch)
+        x, z = x * math.cos(yaw) + z * math.sin(yaw), z * math.cos(yaw) - x * math.sin(yaw) + 300
+        x, y = x * math.cos(roll) - y * math.sin(roll), x * math.sin(roll) + y * math.cos(roll)
+        target.append((size[0] / 2 + 0.75 * size[1] * x / z, size[1] / 2 + 0.75 * size[1] * y / z))
+    way = perspective([(0, 0), (2480, 0), (2480, 3508), (0, 3508)], target)
+    desk = Image.new("RGB", size, (92, 74, 58))
+    seen = sheet.transform(size, Image.Transform.PERSPECTIVE, way, Image.Resampling.BICUBIC)
+    desk.paste(seen, mask=Image.new("L", A4, 255).transform(size, Image.Transform.PERSPECTIVE, way))
+    shadow = Image.linear_gradient("L").rotate(90).resize(size).point(lambda v: 130 + v // 2).convert("RGB")
+    return ImageChops.multiply(desk, shadow)
+
+
+# Phones write 72 dpi, some 300: neither says anything about the sheet.
+save("13 photo.jpg", photo(-7, 3, 2), LETTER, dpi=72, quality=88)
+save("27 photo at an angle.jpg", photo(-18, 5, -2), LETTER, quality=88)
+
+# A page of a thick book on the scanner: the lines bend towards the spine.
+flat, bent = scanned(letter), Image.new("RGB", A4, (247, 246, 242))
+for x in range(A4[0]):
+    bent.paste(flat.crop((x, 0, x + 1, A4[1])), (x, round(165 * math.exp(-x / 500))))
+save("26 bent towards the spine.jpg", bent, LETTER, quality=90)
 
 # Two columns, two facing pages, a receipt.
 column = [line for line in LETTER[10:] if line]

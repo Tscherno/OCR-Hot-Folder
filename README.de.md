@@ -11,7 +11,7 @@ Alles läuft auf dem eigenen Rechner oder Server: keine Cloud, kein Konto, kein 
 * **Liest Text selbst.** Neuronale Netze für lateinische Schrift (Deutsch, Englisch, Französisch, Spanisch und mehr) sind eingebaut
   und laufen auf dem Prozessor. Eine Grafikkarte ist nicht nötig. Sprachen mit vielen eigenen Buchstaben, etwa Polnisch, werden
   weniger zuverlässig gelesen.
-* **Säubert die Seite.** Richtet sie gerade und entfernt graues Papier, Falzlinien, Lochung, Streifen und Staub.
+* **Säubert die Seite.** Richtet sie gerade und entfernt graues Papier, Falzlinien, Lochung, Streifen und Staub. Das Papierformat bleibt erhalten.
 * **Vorsichtig mit deinen Dateien.** Gelesen wird eine Datei erst, wenn sie vollständig ist. Ergebnisse erscheinen erst, wenn
   sie fertig sind. Ein kaputter Scan wird beiseitegelegt und geht nicht verloren.
 * **Weboberfläche auf Deutsch und Englisch**, auch fürs Handy, mit Passwort. Sie startet in der Sprache des Browsers.

@@ -574,30 +574,34 @@ pub fn flatten_lines(img: &mut RgbImage, columns: bool) {
     }
 }
 
-/// Remove dark specks no larger than `size`×`size` pixels. Returns how many.
-pub fn remove_specks(img: &mut RgbImage, size: u32) -> usize {
+/// Remove dark specks no larger than `size`×`size` pixels. A black dot in a line of print
+/// stays: "Berlin · Bonn", dots leading to a page number. Returns how many.
+pub fn remove_specks(img: &mut RgbImage, size: u32, dpi: f32) -> usize {
+    const SPECK: u8 = 1;
+    const PRINT: u8 = 2;
     let (w, h) = (img.width() as usize, img.height() as usize);
     let l = luma(img);
     let g = image::GrayImage::from_raw(w as u32, h as u32, l.clone()).unwrap();
     let thr = crate::ocr::otsu(&g).saturating_add(1);
-    let max_area = (size.clamp(1, 20) * size.clamp(1, 20)) as usize;
-    let mut seen = vec![false; w * h];
-    let mut removed = 0;
+    let size = size.clamp(1, 20);
+    let max_area = (size * size) as usize;
+    let mut kind = vec![0u8; w * h];
+    // Isolated specks: their pixels and left, right, middle row.
+    let mut specks: Vec<(Vec<usize>, i64, i64, i64)> = vec![];
     let mut stack = Vec::new();
     let mut comp = Vec::new();
     for start in 0..w * h {
-        if seen[start] || l[start] >= thr {
+        if kind[start] != 0 || l[start] >= thr {
             continue;
         }
-        seen[start] = true;
+        kind[start] = SPECK;
         stack.push(start);
         comp.clear();
-        let mut too_big = false;
         while let Some(i) = stack.pop() {
             if comp.len() <= max_area {
                 comp.push(i);
             } else {
-                too_big = true;
+                kind[i] = PRINT;
             }
             let (x, y) = ((i % w) as i64, (i / w) as i64);
             for dy in -1..=1 {
@@ -605,45 +609,57 @@ pub fn remove_specks(img: &mut RgbImage, size: u32) -> usize {
                     let (nx, ny) = (x + dx, y + dy);
                     if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
                         let j = ny as usize * w + nx as usize;
-                        if !seen[j] && l[j] < thr {
-                            seen[j] = true;
+                        if kind[j] == 0 && l[j] < thr {
+                            kind[j] = SPECK;
                             stack.push(j);
                         }
                     }
                 }
             }
         }
+        if comp.len() > max_area {
+            comp.iter().for_each(|i| kind[*i] = PRINT);
+            continue;
+        }
         // Only isolated specks: nothing dark close by (keeps i-dots, periods, accents).
-        let isolated = !too_big && {
-            let r = (size.clamp(1, 20) * 3) as i64;
-            let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, 0i64, 0i64);
-            for &i in &comp {
-                let (x, y) = ((i % w) as i64, (i / w) as i64);
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
-            }
-            let mut near = 0;
-            for y in (y0 - r).max(0)..=(y1 + r).min(h as i64 - 1) {
-                for x in (x0 - r).max(0)..=(x1 + r).min(w as i64 - 1) {
-                    let j = y as usize * w + x as usize;
-                    if l[j] < thr && !comp.contains(&j) {
-                        near += 1;
-                    }
-                }
-            }
-            near == 0
-        };
-        if isolated && comp.len() <= max_area {
-            // Paint with the brightest neighbour colour (the paper around it).
-            for &i in &comp {
-                img.put_pixel((i % w) as u32, (i / w) as u32, image::Rgb([255, 255, 255]));
-            }
-            removed += 1;
+        let r = (size * 3) as i64;
+        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, 0i64, 0i64);
+        for &i in &comp {
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let alone = ((y0 - r).max(0)..=(y1 + r).min(h as i64 - 1))
+            .all(|y| ((x0 - r).max(0)..=(x1 + r).min(w as i64 - 1)).all(|x| l[y as usize * w + x as usize] >= thr || comp.contains(&(y as usize * w + x as usize))));
+        if alone {
+            specks.push((comp.clone(), x0, x1, (y0 + y1) / 2));
         }
     }
-    removed
+    let (row, reach) = ((0.3 * dpi / 25.4) as i64, (4. * dpi / 25.4) as i64);
+    let same = (dpi / 300.).round().max(1.) as i64;
+    // What comes next to the side at this height: print (true) or another dot, and how far.
+    let next = |from: i64, step: i64, cy: i64| {
+        (1..=reach).map(|d| (d, from + d * step)).take_while(|(_, x)| (0..w as i64).contains(x)).find_map(|(d, x)| {
+            let at = |y: i64| if (0..h as i64).contains(&y) { kind[y as usize * w + x as usize] } else { 0 };
+            if (cy - row..=cy + row).any(|y| at(y) == PRINT) {
+                Some((true, d))
+            } else {
+                (cy - same..=cy + same).any(|y| at(y) == SPECK).then_some((false, d))
+            }
+        })
+    };
+    let in_line = |(comp, x0, x1, cy): &(Vec<usize>, i64, i64, i64)| {
+        comp.iter().any(|i| l[*i] < 110)
+            && match (next(*x0, -1, *cy), next(*x1, 1, *cy)) {
+                (Some((true, _)), Some(_)) | (Some(_), Some((true, _))) => true,
+                (Some((_, a)), Some((_, b))) => (a - b).abs() <= 2 * same,
+                _ => false,
+            }
+    };
+    let dust: Vec<_> = specks.iter().filter(|s| !in_line(s)).collect();
+    for i in dust.iter().flat_map(|s| &s.0) {
+        img.put_pixel((i % w) as u32, (i / w) as u32, image::Rgb([255, 255, 255]));
+    }
+    dust.len()
 }
 
 #[cfg(test)]
@@ -746,10 +762,45 @@ mod tests {
     }
 
     #[test]
+    fn dots_in_a_line_of_print_are_no_dust() {
+        let mut img = RgbImage::from_pixel(700, 200, Rgb([250; 3]));
+        let mut block = |x0: u32, y0: u32, w: u32, h: u32, c: u8| (y0..y0 + h).for_each(|y| (x0..x0 + w).for_each(|x| img.put_pixel(x, y, Rgb([c; 3]))));
+        block(50, 50, 150, 30, 20);
+        block(218, 64, 3, 3, 20); // a middle dot between two words
+        block(240, 50, 150, 30, 20);
+        (0..8).for_each(|i| block(410 + 25 * i, 77, 3, 3, 20)); // dots leading to a number
+        block(615, 50, 40, 30, 20);
+        block(300, 120, 3, 3, 20); // dust below the line,
+        block(20, 65, 3, 3, 20); // in the margin,
+        block(224, 100, 3, 3, 20); // and between two lines
+        block(50, 140, 300, 30, 20);
+        assert_eq!(remove_specks(&mut img, 3, 300.), 3);
+        assert_eq!([(219, 65), (411, 78), (586, 78), (301, 121), (21, 66), (225, 101)].map(|(x, y)| img.get_pixel(x, y)[0] < 100), [true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn dust_does_not_protect_dust() {
+        let mut img = RgbImage::from_pixel(1180, 1180, Rgb([255; 3]));
+        let mut n = 7u32;
+        let mut dice = |to: u32| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (n >> 8) % to
+        };
+        for _ in 0..1500 {
+            let (x, y) = (dice(1177), dice(1177));
+            (0..4).for_each(|i| img.put_pixel(x + i % 2, y + i / 2, Rgb([15; 3])));
+        }
+        // Without any print around only few of about a thousand separate specks may stay.
+        let all = remove_specks(&mut img.clone(), 3, 1.);
+        let gone = remove_specks(&mut img, 3, 300.);
+        assert!(all > 700 && gone * 100 >= all * 97, "{gone} of {all}");
+    }
+
+    #[test]
     fn removes_specks_keeps_text() {
         let mut img = page();
         img.put_pixel(390, 495, Rgb([0, 0, 0]));
-        let n = remove_specks(&mut img, 3);
+        let n = remove_specks(&mut img, 3, 300.);
         assert!(n >= 1);
         assert!(img.get_pixel(390, 495).0[0] > 200);
         assert!(img.get_pixel(25, 25).0[0] < 100);

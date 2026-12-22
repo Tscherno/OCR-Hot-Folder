@@ -723,7 +723,7 @@ const editor = {
         ${more("more-processing", special(processing), t("Books, photos, corrections and more"), html`
           ${processing.page === "clean" && html`<fieldset class="sub"><legend>${t("Clean up removes")}</legend>
             ${check("processing.folds", t("Fold lines"))}${check("processing.holes", t("Punch holes and marks along the edge"))}${check("processing.dust", t("Dust and specks"))}</fieldset>`}
-          ${processing.page !== "original" && check("processing.flatten", t("Flatten photographed pages"), t("For photos of paper and curved book pages. Takes longer."))}
+          ${processing.page !== "original" && check("processing.flatten", t("Flatten photographed pages"), t("For photos of paper and curved book pages. Flat scans stay as they are. Takes longer."))}
           ${check("processing.splitSpreads", t("Split double pages"), t("Two facing pages of a book become two pages."))}
           ${check("processing.barcodes", t("Put barcodes and QR codes into the text"))}
           ${check("processing.redoPdfText", t("Read PDFs again that already contain text"), t("Otherwise their own text is used, and PDFs made on a computer are saved unchanged."))}

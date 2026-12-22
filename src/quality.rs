@@ -579,6 +579,178 @@ pub fn rotate(img: &RgbImage, deg: f32) -> RgbImage {
     ocr::rotate_small(&padded, deg)
 }
 
+/// How far the text lines of a straightened page bend or fan out, in millimetres: the largest
+/// distance from a straight line in the direction of the page. Taken for bands of the page, of
+/// which a quarter may be worse, since tables and pictures mislead it. The page is cut into
+/// bands and upright strips; the rows of neighbouring strips are shifted until they match.
+/// None if no line is long enough, as in narrow columns.
+pub fn line_bend(img: &RgbImage, dpi: f32) -> Option<f32> {
+    const STRIPS: usize = 12;
+    const BANDS: usize = 8;
+    let scale = 1500. / img.width().max(img.height()).max(1) as f32;
+    let (w, h) = ((img.width() as f32 * scale).round() as u32, (img.height() as f32 * scale).round() as u32);
+    let gray = imageops::resize(&imageops::grayscale(img), w.max(1), h.max(1), imageops::FilterType::Triangle);
+    let mm = 25.4 / (dpi * scale);
+    let (sw, bh) = (w as usize / STRIPS, h as usize / BANDS);
+    let reach = ((4. / mm) as usize).max(4).min(bh / 3);
+    if sw < 8 || bh < 30 {
+        return None;
+    }
+    let mut lines: Vec<Vec<(f32, f32)>> = vec![];
+    for band in 0..BANDS {
+        // Ink per row in each strip; None: too little print, or a picture.
+        let rows: Vec<Option<Vec<f32>>> = (0..STRIPS)
+            .map(|s| {
+                let ink = |y: usize| -> f32 {
+                    (s * sw..(s + 1) * sw).map(|x| 200u8.saturating_sub(gray.get_pixel(x as u32, (band * bh + y) as u32)[0]).min(120) as f32 / 120.).sum()
+                };
+                let mut v: Vec<f32> = (0..bh).map(ink).collect();
+                let (sum, max) = (v.iter().sum::<f32>(), v.iter().fold(0f32, |a, b| a.max(*b)));
+                let full = v.iter().filter(|r| **r > max * 0.3).count();
+                v.iter_mut().for_each(|r| *r -= sum / bh as f32);
+                (sum > 0.012 * (sw * bh) as f32 && full * 4 < bh * 3).then_some(v)
+            })
+            .collect();
+        let mut line: Vec<(f32, f32)> = vec![];
+        for s in 0..=STRIPS {
+            let here = rows.get(s).and_then(Option::as_ref);
+            let before = s.checked_sub(1).and_then(|b| rows[b].as_ref());
+            let step = here.zip(before).and_then(|(b, a)| {
+                let norm = (a.iter().map(|v| v * v).sum::<f32>() * b.iter().map(|v| v * v).sum::<f32>()).sqrt() + 1e-6;
+                let fit = |d: usize| (reach..bh - reach).map(|y| a[y] * b[y + d - reach]).sum::<f32>();
+                let best = (0..=2 * reach).map(|d| (fit(d), d)).fold((f32::MIN, 0), |a, b| if b.0 > a.0 { b } else { a });
+                (best.0 >= 0.45 * norm).then_some(best.1 as f32 - reach as f32)
+            });
+            if let (Some(step), Some(&(_, y))) = (step, line.last()) {
+                line.push((s as f32, y + step));
+                continue;
+            }
+            let next = here.map(|_| (s as f32, 0.)).into_iter().collect();
+            let done = std::mem::replace(&mut line, next);
+            if done.len() >= 5 {
+                lines.push(done);
+            }
+        }
+    }
+    let middle = |l: &[(f32, f32)]| {
+        let n = l.len() as f32;
+        (l.iter().map(|p| p.0).sum::<f32>() / n, l.iter().map(|p| p.1).sum::<f32>() / n)
+    };
+    let mut slopes: Vec<f32> = lines
+        .iter()
+        .map(|l| {
+            let (mx, my) = middle(l);
+            l.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f32>() / l.iter().map(|p| (p.0 - mx).powi(2)).sum::<f32>()
+        })
+        .collect();
+    slopes.sort_by(f32::total_cmp);
+    let slope = (*slopes.get(slopes.len().checked_sub(1)? / 2)? + slopes[slopes.len() / 2]) / 2.;
+    let mut bends: Vec<f32> = lines
+        .iter()
+        .map(|l| {
+            let (mx, my) = middle(l);
+            l.iter().map(|p| (p.1 - my - slope * (p.0 - mx)).abs()).fold(0., f32::max) * mm
+        })
+        .collect();
+    bends.sort_by(f32::total_cmp);
+    Some(bends[(bends.len() - 1) * 3 / 4])
+}
+
+/// Usual sheets in inches: A3 to A6, B5 (and the Japanese one), Letter, Legal, Tabloid.
+const SHEETS: [(f32, f32); 9] =
+    [(11.693, 16.535), (8.268, 11.693), (5.827, 8.268), (4.134, 5.827), (6.929, 9.843), (7.165, 10.118), (8.5, 11.), (8.5, 14.), (11., 17.)];
+
+/// The usual sheet a scan of this size comes from: scanners are off by a few millimetres.
+pub fn usual_sheet(size: (f32, f32)) -> Option<(f32, f32)> {
+    let near = |a: f32, b: f32| (a / b - 1.).abs() <= 0.025;
+    SHEETS.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).find(|s| near(size.0, s.0) && near(size.1, s.1))
+}
+
+/// Whether the resolution of a picture also holds for a sheet that was cut out of it (sizes in
+/// inches). Phones name one that says nothing, and in a PDF their photos fill an A4 page.
+pub fn from_scanner(picture: (f32, f32), sheet: (f32, f32), tilt: f64) -> bool {
+    let glass = usual_sheet(picture).is_some() || (picture.0 / 8.5 - 1.).abs() < 0.025 && (picture.1 / 11.693 - 1.).abs() < 0.025;
+    tilt < 0.08 && (usual_sheet(sheet).is_some() || glass && sheet.0.max(sheet.1) < 0.8 * picture.0.max(picture.1))
+}
+
+/// The resolution of a sheet cut out of a photo, whose true size nobody knows: A4 or Letter if
+/// the sides fit to 8 %, as far as the focal length of the camera can mislead.
+pub fn photo_dpi(w: u32, h: u32) -> Option<f32> {
+    let (long, short) = (w.max(h) as f32, w.min(h) as f32);
+    let (a, b) = SHEETS.into_iter().filter(|s| s.0 > 8. && s.0 < 9. && s.1 < 12.).min_by(|a, b| {
+        let off = |s: &(f32, f32)| (long / short - s.1 / s.0).abs();
+        off(a).total_cmp(&off(b))
+    })?;
+    ((long / short) / (b / a) - 1.).abs().le(&0.08).then(|| ((long * short) / (a * b)).sqrt())
+}
+
+/// Give the page the size of its sheet (inches) again, so that all pages of a document are
+/// alike. A page that is far from it stays as it is.
+pub fn fit_paper(img: RgbImage, dpi: &mut f32, paper: (f32, f32)) -> RgbImage {
+    let paper = usual_sheet(paper).unwrap_or(paper);
+    let near = |have: u32, inches: f32| (0.85..=1.18).contains(&(have as f32 / (inches * *dpi)));
+    if near(img.width(), paper.0) && near(img.height(), paper.1) { resize_paper(img, dpi, paper) } else { img }
+}
+
+/// The colour of the paper: what most of the outer edge looks like.
+fn edge_colour(img: &RgbImage) -> [u8; 3] {
+    let (w, h) = img.dimensions();
+    let mut edge = vec![[0u32; 256]; 3];
+    for (x, y, p) in img.enumerate_pixels() {
+        if x < 3 || y < 3 || x + 3 >= w || y + 3 >= h {
+            (0..3).for_each(|c| edge[c][p[c] as usize] += 1);
+        }
+    }
+    std::array::from_fn(|c| {
+        let (half, mut n) = (edge[c].iter().sum::<u32>() / 2, 0);
+        (0..=255).find(|v| { n += edge[c][*v as usize]; n > half }).unwrap_or(255)
+    })
+}
+
+/// Left, top, right and bottom of what is on the paper, pencil and pale stamps too, but not
+/// single dots.
+pub fn print_box(img: &RgbImage, dpi: f32) -> [u32; 4] {
+    let ((w, h), margin) = (img.dimensions(), edge_colour(img));
+    let (mut columns, mut rows) = (vec![0u32; w as usize], vec![0u32; h as usize]);
+    for (x, y, p) in img.enumerate_pixels() {
+        if (0..3).any(|c| p[c].abs_diff(margin[c]) > 24) {
+            columns[x as usize] += 1;
+            rows[y as usize] += 1;
+        }
+    }
+    let least = (dpi / 50.).max(3.) as u32;
+    let span = |n: &[u32]| {
+        let first = n.iter().position(|v| *v >= least).unwrap_or(n.len() / 2) as u32;
+        (first, n.iter().rposition(|v| *v >= least).map_or(first, |l| l as u32 + 1))
+    };
+    let ((x0, x1), (y0, y1)) = (span(&columns), span(&rows));
+    [x0, y0, x1, y1]
+}
+
+/// Bring the page to this size (inches). Empty margin is cut off or added; if print is in the
+/// way the page is reduced as far as needed.
+pub fn resize_paper(img: RgbImage, dpi: &mut f32, paper: (f32, f32)) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let size = |dpi: f32| ((paper.0 * dpi).round().max(1.) as u32, (paper.1 * dpi).round().max(1.) as u32);
+    let (mut tw, mut th) = size(*dpi);
+    if (tw, th) == (w, h) {
+        return img;
+    }
+    let (margin, [x0, y0, x1, y1]) = (edge_colour(&img), print_box(&img, *dpi));
+    let excess = ((x1 - x0) as f32 / tw as f32).max((y1 - y0) as f32 / th as f32);
+    if excess > 1. {
+        *dpi *= excess;
+        (tw, th) = size(*dpi);
+        (tw, th) = (tw.max(x1 - x0), th.max(y1 - y0));
+    }
+    // The middle of the page, moved so far that all print is on it.
+    let start = |have: u32, want: u32, from: u32, to: u32| ((have as i64 - want as i64) / 2).clamp(to as i64 - want as i64, from as i64);
+    let (x, y) = (start(w, tw, x0, x1), start(h, th, y0, y1));
+    let mut page = RgbImage::from_pixel(tw, th, Rgb(margin));
+    imageops::replace(&mut page, &img, -x, -y);
+    page
+}
+
 /// Thermal prints and dot matrix originals often have discontinuous strokes.
 /// This filter only touches the normalized OCR input at 48 px line height.
 pub fn strengthen(line: &mut RgbImage) {
@@ -1182,7 +1354,7 @@ pub fn confirm_rotation(m: &ocr::Models, img: &RgbImage, deg: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ocr::Word;
 
@@ -1193,6 +1365,109 @@ mod tests {
         correct(&mut t, "Rechnnug = Rechnung\nMuller => Müller\n\n= x\n");
         let words: Vec<&str> = t.lines[0].words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(words, ["Rechnung,", "Rechnung", "(Müller)", "a=b"]);
+    }
+
+    /// An A4 page at 150 dpi with rows that look like print, moved down by `shift` mm at `x` (0 to 1).
+    pub(crate) fn printed_page(shift: impl Fn(f32) -> f32) -> RgbImage {
+        printed(|x, _| shift(x))
+    }
+
+    fn printed(shift: impl Fn(f32, f32) -> f32) -> RgbImage {
+        let (w, h) = (1240u32, 1754u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([255; 3]));
+        for x in 120..1120 {
+            for row in 0..38i64 {
+                let down = (shift(x as f32 / w as f32, row as f32 / 38.) * 150. / 25.4).round() as i64;
+                let letter = (x as i64 / 11 * 7919 + row * 104_729) % 97;
+                if letter % 5 == 0 || x % 11 > 7 {
+                    continue;
+                }
+                let top = 130 + row * 40 - if letter % 3 == 0 { 7 } else { 0 };
+                for y in top..130 + row * 40 + 13 {
+                    img.put_pixel(x, (y + down) as u32, Rgb([30; 3]));
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn only_bent_lines_count_as_bent() {
+        let bend = |shift: &dyn Fn(f32) -> f32| line_bend(&printed_page(shift), 150.).unwrap();
+        assert_eq!(bend(&|_| 0.), 0.);
+        assert!(bend(&|x| x * 3.) < 0.2, "a slanting line is straight");
+        for mm in [3., 6.] {
+            assert!(bend(&|x| mm * (x * std::f32::consts::PI).sin()) > 0.5, "arch of {mm} mm");
+            assert!(bend(&|x| mm * (-5. * x).exp()) > 0.3, "book of {mm} mm");
+        }
+        let part = printed(|x, y| if y > 0.6 { 3. * (x * std::f32::consts::PI).sin() } else { 0. });
+        assert!(line_bend(&part, 150.).unwrap() > 0.5, "only the lower part is bent");
+        let fan = printed(|x, y| (x - 0.5) * 210. * (2. - 4. * y).to_radians().tan());
+        assert!(line_bend(&fan, 150.).unwrap() > 0.8, "lines fan out");
+        assert_eq!(line_bend(&RgbImage::from_pixel(1240, 1754, Rgb([255; 3])), 150.), None);
+        assert_eq!(line_bend(&RgbImage::from_pixel(9, 3, Rgb([0; 3])), 150.), None);
+    }
+
+    #[test]
+    fn pages_keep_the_size_of_their_sheet() {
+        let a4 = (8.268, 11.693);
+        let with_print = |w: u32, h: u32, print: [u32; 4]| {
+            RgbImage::from_fn(w, h, |x, y| Rgb([if (print[0]..print[2]).contains(&x) && (print[1]..print[3]).contains(&y) { 20 } else { 250 }; 3]))
+        };
+        let count = |img: &RgbImage| img.pixels().filter(|p| p[0] == 20).count();
+        // Larger, smaller, off centre, a scan 3 mm short: always A4 without any loss.
+        for (w, h, print, paper) in [
+            (1300, 1800, [100, 100, 1200, 1700], a4),
+            (1200, 1740, [5, 5, 1195, 1735], a4),
+            (1290, 1754, [55, 10, 1290, 1754], a4),
+            (1224, 1732, [100, 100, 1100, 1600], (8.16, 11.55)),
+            (1754, 1240, [10, 10, 1700, 1200], (11.693, 8.268)),
+        ] {
+            let (img, mut dpi) = (with_print(w, h, print), 150.);
+            let page = fit_paper(img.clone(), &mut dpi, paper);
+            assert_eq!((page.dimensions(), dpi), (if w < h { (1240, 1754) } else { (1754, 1240) }, 150.));
+            assert_eq!(count(&page), count(&img));
+            assert!(page.pixels().all(|p| p[0] == 20 || p[0] == 250), "the margin has the colour of the paper");
+        }
+        // Print from edge to edge of a larger picture: reduced, not cut off.
+        let (img, mut dpi) = (RgbImage::from_fn(1300, 1800, |x, y| Rgb([if (x / 10 + y / 10) % 2 == 0 { 20 } else { 250 }; 3])), 150.);
+        let page = fit_paper(img.clone(), &mut dpi, a4);
+        assert_eq!(count(&page), count(&img));
+        assert!((page.width() as f32 / dpi - a4.0).abs() < 0.02 && (page.height() as f32 / dpi - a4.1).abs() < 0.02);
+        // A little too wide by a bar from edge to edge: hardly reduced, the white border goes.
+        let (img, mut dpi) = (with_print(1380, 1894, [69, 200, 1312, 260]), 150.);
+        let page = fit_paper(img.clone(), &mut dpi, a4);
+        assert_eq!((count(&page), page.width()), (count(&img), 1243));
+        assert!((150.0..151.).contains(&dpi));
+        // Pencil in the margin is not cut off either.
+        let mut img = with_print(1302, 1800, [900, 100, 1302, 1700]);
+        (300..340).for_each(|y| (20..60).for_each(|x| img.put_pixel(x, y, Rgb([185; 3]))));
+        let mut dpi = 150.;
+        let page = fit_paper(img, &mut dpi, a4);
+        assert_eq!(page.pixels().filter(|p| p[0] == 185).count(), 1600);
+        // Coloured paper is continued in its colour.
+        let mut dpi = 150.;
+        let page = fit_paper(RgbImage::from_pixel(1210, 1725, Rgb([250, 235, 140])), &mut dpi, a4);
+        assert_eq!((page.dimensions(), dpi), ((1240, 1754), 150.));
+        assert!(page.pixels().all(|p| p.0 == [250, 235, 140]));
+        // Receipts and other sheets keep their own size.
+        let (img, mut dpi) = (with_print(480, 1210, [20, 20, 400, 1100]), 150.);
+        assert_eq!(fit_paper(img, &mut dpi, (3.15, 8.)).dimensions(), (473, 1200));
+        assert_eq!(photo_dpi(2256, 3142).map(f32::round), Some(271.), "nearly A4");
+        assert_eq!(photo_dpi(3300, 2550).map(f32::round), Some(300.), "Letter, lying");
+        assert_eq!((photo_dpi(1000, 3000), photo_dpi(2000, 2000)), (None, None));
+        let mm = |w: f32, h: f32| (w / 25.4, h / 25.4);
+        for (picture, sheet, tilt, scanner) in [
+            (mm(210., 297.), mm(148., 210.), 0.035, true),  // A5, torn a little askew
+            (mm(216., 297.), mm(100., 150.), 0., true),     // a print on the glass
+            (mm(210., 297.), mm(191., 266.), 0.02, false),  // a photo of A4 in a PDF
+            (mm(229., 305.), mm(160., 226.), 0., false),    // a phone that writes 300 dpi
+            (mm(210., 297.), mm(148., 210.), 0.2, false),   // seen at an angle
+        ] {
+            assert_eq!(from_scanner(picture, sheet, tilt), scanner, "{picture:?} {sheet:?}");
+        }
+        assert_eq!(usual_sheet((8.5, 11.)), Some((8.5, 11.)));
+        assert_eq!(usual_sheet((8.27, 11.03)), None, "a photo in the format 4:3");
     }
 
     #[test]

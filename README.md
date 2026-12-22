@@ -11,7 +11,7 @@ Everything runs on your own computer or server: no cloud, no account, no other O
 * **Finds text by itself.** Neural networks for Latin script (German, English, French, Spanish and more) are built in and run
   on the processor. No graphics card is needed. Languages with many letters of their own, such as Polish, are read less
   reliably.
-* **Cleans the page.** Straightens it and removes grey paper, fold lines, punch holes, streaks and dust.
+* **Cleans the page.** Straightens it and removes grey paper, fold lines, punch holes, streaks and dust. The paper size stays the same.
 * **Careful with your files.** A file is read only once it is complete, results appear only when they are
   finished, and a broken scan is set aside instead of being lost.
 * **English and German** web page, usable on a phone, with a password. It starts in the language of the browser.
@@ -127,7 +127,7 @@ The program is written in Rust, the page in plain JavaScript without a build ste
 ```bash
 cargo test --release
 python -m pip install -r tests/requirements.txt
-python tests/samples.py samples                                   # draws 25 invented scans and 3 broken files
+python tests/samples.py samples                                   # draws 27 invented scans and 3 broken files
 HF_PASSWORD=... python tests/check_samples.py samples http://127.0.0.1:8080
 bash tests/login_smoke.sh target/release/ocr-hotfolder            # login of the real program
 ```
