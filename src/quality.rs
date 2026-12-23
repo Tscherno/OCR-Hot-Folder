@@ -404,6 +404,166 @@ pub fn drop_noise(t: &mut PageText, known: impl Fn(&str) -> bool) -> usize {
     n
 }
 
+/// How far print and paper differ in the box of a word, in grey levels. Light print on dark
+/// counts as well. A few pixels are enough, about a full stop: a share of the box would miss a
+/// black minus or a "1", as the boxes are often much larger than the print.
+fn contrast(img: &RgbImage, w: &ocr::Word) -> f32 {
+    let (x0, y0) = (w.x0.max(0.) as u32, w.y0.max(0.) as u32);
+    let (x1, y1) = ((w.x1.ceil().max(0.) as u32).min(img.width()), (w.y1.ceil().max(0.) as u32).min(img.height()));
+    let mut tones = [0u32; 256];
+    for (x, y) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))) {
+        let [r, g, b] = img.get_pixel(x, y).0;
+        tones[((r as u32 + 2 * g as u32 + b as u32) / 4) as usize] += 1;
+    }
+    let all: u32 = tones.iter().sum();
+    if all == 0 {
+        return 0.;
+    }
+    // The tone of the n-th darkest or lightest pixel.
+    let nth = |n: u32, from_light: bool| {
+        let mut sum = 0;
+        (0..256).map(|t| if from_light { 255 - t } else { t }).find(|t| {
+            sum += tones[*t];
+            sum > n
+        })
+    };
+    let spot = (((y1 - y0) as f32).powi(2) * 0.01).max(3.) as u32;
+    let paper = nth(all / 2, false).unwrap_or(255);
+    let dark = nth(spot, false).unwrap_or(paper);
+    let light = nth(spot, true).unwrap_or(paper);
+    paper.saturating_sub(dark).max(light.saturating_sub(paper)) as f32
+}
+
+/// Take out words where the finished page shows next to nothing: the recognition also finds
+/// "words" in shadows and in what is left of the back, mirrored print even with a certainty of
+/// 95 %. Unlike in `drop_noise` figures and dictionary words are no excuse, nobody could check
+/// them on the page. Measured on 8,600 words: no real one was both that pale and below 96 %, but two
+/// thirds of the invented ones. The certainty is that of the text box, in mirrored print single short words look sure.
+/// Returns the number of words left out.
+pub fn drop_unseen(t: &mut PageText, img: &RgbImage) -> usize {
+    let mut usual: Vec<f32> = t.lines.iter().flat_map(|l| &l.words).filter(|w| w.conf >= 0.9).map(|w| contrast(img, w)).collect();
+    if usual.len() < 8 {
+        return 0;
+    }
+    usual.sort_by(f32::total_cmp);
+    // A pale stamp stays, however black the rest of the page is.
+    let least = (0.22 * usual[usual.len() / 2]).min(45.);
+    let mut dropped = Vec::new();
+    for l in &mut t.lines {
+        let mut kept = Vec::with_capacity(l.words.len());
+        for b in l.words.chunk_by(|a, b| a.y0 == b.y0 && a.y1 == b.y1) {
+            let sure = b.iter().map(|w| w.conf).sum::<f32>() / b.len() as f32 >= 0.96;
+            for w in b {
+                // Marks alone are never invented words, and the dots between the parts of a
+                // letterhead are smaller than what counts as print here.
+                let mark = !w.text.contains(char::is_alphanumeric);
+                // The box is an estimate, that of a single character can lie beside its print.
+                let mut place = w.clone();
+                if w.text.chars().count() == 1 {
+                    let beside = 0.25 * (w.y1 - w.y0);
+                    (place.x0, place.x1) = (w.x0 - beside, w.x1 + beside);
+                }
+                if sure || mark || contrast(img, &place) >= least {
+                    kept.push(w.clone());
+                } else {
+                    dropped.push(w.conf);
+                }
+            }
+        }
+        l.words = kept;
+    }
+    t.lines.retain(|l| !l.words.is_empty());
+    let n = dropped.len();
+    t.left_out.extend(dropped);
+    n
+}
+
+/// "§ 3" is often read as "§3". Put the space back where the print shows it; some documents
+/// really write it without one. Returns the number of words divided.
+pub fn space_after_section_sign(t: &mut PageText, img: &RgbImage) -> usize {
+    let mut n = 0;
+    for l in t.lines.iter_mut().filter(|l| l.vertical == 0) {
+        for j in (0..l.words.len()).rev() {
+            let w = &l.words[j];
+            let text: Vec<char> = w.text.chars().collect();
+            let opening = text.iter().take_while(|c| "([„\"'".contains(**c)).count();
+            let signs = text[opening..].iter().take_while(|c| **c == '§').count();
+            let start = opening + signs;
+            if signs == 0 || !text.get(start).is_some_and(char::is_ascii_digit) {
+                continue;
+            }
+            let height = w.y1 - w.y0;
+            // The box is an estimate, but the word before does not belong to it.
+            let left = if j == 0 { 0. } else { (l.words[j - 1].x1 + w.x0) / 2. };
+            let (x0, x1) = ((w.x0 - 0.15 * height).max(left).max(0.) as u32, (w.x1.ceil().max(0.) as u32).min(img.width()));
+            // The upper and lower part may belong to a fold or the neighbouring lines.
+            let (y0, y1) = ((w.y0 + 0.2 * height).max(0.) as u32, ((w.y1 - 0.2 * height).max(0.) as u32).min(img.height()));
+            let half = contrast(img, w) / 2.;
+            let paper = median_tone(img, (x0, w.y0.max(0.) as u32, x1, (w.y1.max(0.) as u32).min(img.height())));
+            let print = |x: u32| {
+                let differs = |y: &u32| {
+                    let [r, g, b] = img.get_pixel(x, *y).0;
+                    (paper - (r as f32 + 2. * g as f32 + b as f32) / 4.).abs() > half
+                };
+                (y0..y1).filter(differs).count() as u32
+            };
+            // Strips of print from left to right with their greatest height: the signs, then
+            // the first figure.
+            let (mut strips, mut inside) = (Vec::<(u32, u32, u32)>::new(), false);
+            for x in x0..x1 {
+                let rows = print(x);
+                match strips.last_mut() {
+                    Some(s) if rows > 1 && inside => (s.1, s.2) = (x + 1, s.2.max(rows)),
+                    _ if rows > 1 => strips.push((x, x + 1, rows)),
+                    _ => {}
+                }
+                inside = rows > 1;
+            }
+            // A speck is narrow and low, a "1" only narrow. What touches the left edge is
+            // the end of something else.
+            strips.retain(|s| s.0 > x0 && ((s.1 - s.0) as f32 > 0.08 * height || s.2 * 2 > y1 - y0));
+            if opening > 0 && strips.len() != text.len() {
+                continue;
+            }
+            let (Some(sign), Some(figure)) = (strips.get(start - 1), strips.get(start)) else { continue };
+            // The gap in widths of the sign, in twelve typefaces and on real scans: up to 0.5
+            // without a space and from 0.72 with one. A "1" has more room around it, up to
+            // 0.71 without and from 0.82 with a space.
+            let least = if text[start] == '1' { 0.77 } else { 0.62 };
+            if ((figure.0 - sign.1) as f32) < least * (sign.1 - sign.0) as f32 {
+                continue;
+            }
+            let mut tail = w.clone();
+            tail.text = text[start..].iter().collect();
+            tail.x0 = figure.0 as f32;
+            let head = &mut l.words[j];
+            head.text = text[..start].iter().collect();
+            head.x1 = sign.1 as f32;
+            // A doubt about the number is not one about the sign.
+            head.check_number = false;
+            head.evidence.clear();
+            l.words.insert(j + 1, tail);
+            n += 1;
+        }
+    }
+    n
+}
+
+fn median_tone(img: &RgbImage, (x0, y0, x1, y1): (u32, u32, u32, u32)) -> f32 {
+    let mut tones: Vec<u32> = (y0..y1)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let [r, g, b] = img.get_pixel(x, y).0;
+            (r as u32 + 2 * g as u32 + b as u32) / 4
+        })
+        .collect();
+    if tones.is_empty() {
+        return 255.;
+    }
+    let middle = tones.len() / 2;
+    *tones.select_nth_unstable(middle).1 as f32
+}
+
 /// Old-style figures: their zero looks like the letter o ("2o26", "85,0o"). A last o after a
 /// whole number may be a degree sign ("20o") and stays.
 pub fn round_zeros(t: &mut PageText) {
@@ -1817,6 +1977,92 @@ pub(crate) mod tests {
         let mut hand = PageText { lines: vec![line(0., 60., &[("Libe", 0.5), ("Oma", 0.4)])], ..Default::default() };
         assert_eq!(drop_noise(&mut hand, |_| false), 0);
         assert_eq!(hand.lines.len(), 1);
+    }
+
+    /// A white page with one word per line; every word is printed as strokes of its tone.
+    fn page_in_tones(words: &[(&str, f32, u8)]) -> (PageText, RgbImage) {
+        let mut img = RgbImage::from_pixel(600, 60 * words.len() as u32 + 60, Rgb([253; 3]));
+        let mut t = PageText { width: 600, height: img.height(), ..Default::default() };
+        for (i, (text, conf, tone)) in words.iter().enumerate() {
+            let y = 40 + 60 * i as u32;
+            for x in (100..300).filter(|x| x % 12 < 4) {
+                (y + 8..y + 32).for_each(|y| img.put_pixel(x, y, Rgb([*tone; 3])));
+            }
+            let (y0, y1) = (y as f32, y as f32 + 40.);
+            let w = Word { text: text.to_string(), conf: *conf, x0: 96., x1: 304., y0, y1, ..Default::default() };
+            t.lines.push(Line { words: vec![w], x0: 96., x1: 304., y0, y1, ..Default::default() });
+        }
+        (t, img)
+    }
+
+    #[test]
+    fn words_nobody_can_see_are_left_out() {
+        let mut words = vec![("print", 0.99, 40); 9];
+        // From a shadow: figures and a dictionary word; the last one is mirrored print. Real: pencil, a pale stamp, a sure one.
+        words.extend([("2.538", 0.49, 236), ("Aber", 0.37, 248), ("·", 0.8, 253), ("14.03.2024", 0.4, 170), ("Kopie", 0.6, 195), ("hell", 0.97, 236), ("ollaH", 0.95, 236)]);
+        let (mut t, img) = page_in_tones(&words);
+        assert_eq!(drop_unseen(&mut t, &img), 3);
+        let left: Vec<String> = t.lines[9..].iter().map(|l| l.text()).collect();
+        assert_eq!(left, ["·", "14.03.2024", "Kopie", "hell"]);
+        assert_eq!(t.left_out, [0.49, 0.37, 0.95], "the certainty of the page still counts them");
+        // Light print on a dark bar is there to see.
+        let (mut t, mut img) = page_in_tones(&[("print", 0.99, 40); 10]);
+        for (x, y) in (90..310).flat_map(|x| (580..620).map(move |y| (x, y))) {
+            img.put_pixel(x, y, Rgb([if x % 12 < 4 { 250 } else { 60 }; 3]));
+        }
+        t.lines[9].words[0].conf = 0.5;
+        assert_eq!(drop_unseen(&mut t, &img), 0);
+        // A small black mark read as a letter in a much wider box, on a pure white page.
+        let (mut t, _) = page_in_tones(&[("print", 0.99, 40); 11]);
+        let mut img = page_in_tones(&[("print", 0.99, 40); 9]).1;
+        let below = img.height();
+        img = RgbImage::from_fn(600, below + 120, |x, y| {
+            let ink = y < below - 20 && x < 600 && img.get_pixel(x, y).0[0] < 100;
+            let minus = (598..602).contains(&y) && (150..162).contains(&x);
+            let stop = (660..665).contains(&y) && (150..155).contains(&x);
+            Rgb([if ink || minus || stop { 20 } else { 255 }; 3])
+        });
+        (t.lines[9].words[0].text, t.lines[9].words[0].conf) = ("1".into(), 0.9);
+        (t.lines[10].words[0].text, t.lines[10].words[0].conf) = ("i".into(), 0.9);
+        assert_eq!(drop_unseen(&mut t, &img), 0);
+        // The box of a "1" just misses its print.
+        t.lines[9].words[0].x0 = 163.;
+        t.lines[9].words[0].x1 = 170.;
+        let row = &t.lines[9].words[0];
+        assert_eq!((contrast(&img, row), row.y1 - row.y0 > 8.), (0., true));
+        assert_eq!(drop_unseen(&mut t, &img), 0);
+        // Too little print to know what is usual.
+        let (mut t, img) = page_in_tones(&[("print", 0.99, 40), ("2.538", 0.49, 236)]);
+        assert_eq!(drop_unseen(&mut t, &img), 0);
+    }
+
+    #[test]
+    fn the_space_after_a_section_sign_is_seen() {
+        let page = |text: &str, strips: &[(u32, u32)]| {
+            let mut img = RgbImage::from_pixel(300, 80, Rgb([250; 3]));
+            for (x, y) in strips.iter().flat_map(|s| s.0..s.1).flat_map(|x| (28..52).map(move |y| (x, y))) {
+                img.put_pixel(x, y, Rgb([30; 3]));
+            }
+            let end = strips.last().unwrap().1 as f32;
+            let w = Word { text: text.into(), conf: 0.95, x0: 48., x1: end + 2., y0: 20., y1: 60., ..Default::default() };
+            (PageText { lines: vec![Line { words: vec![w], ..Default::default() }], ..Default::default() }, img)
+        };
+        let read = |text: &str, strips: &[(u32, u32)]| {
+            let (mut t, img) = page(text, strips);
+            space_after_section_sign(&mut t, &img);
+            t.lines[0].text()
+        };
+        assert_eq!(read("§3", &[(50, 62), (72, 83)]), "§ 3");
+        assert_eq!(read("§14", &[(50, 62), (69, 72), (77, 88)]), "§14", "printed without a space, with a thin 1");
+        assert_eq!(read("§1", &[(50, 62), (72, 75)]), "§ 1");
+        assert_eq!(read("§14", &[(50, 62), (70, 73), (78, 89)]), "§14", "0.67 widths: wide only because of the 1");
+        assert_eq!(read("§4", &[(50, 62), (70, 81)]), "§ 4");
+        assert_eq!(read("§§12", &[(50, 62), (65, 77), (88, 91), (96, 107)]), "§§ 12");
+        assert_eq!(read("(§3", &[(50, 53), (56, 68), (78, 89)]), "(§ 3");
+        assert_eq!(read("(§3", &[(50, 65), (75, 86)]), "(§3", "the bracket touches the sign");
+        assert_eq!(read("A3", &[(50, 62), (72, 83)]), "A3");
+        // The end of the word before is not the sign.
+        assert_eq!(read("§3", &[(38, 45), (55, 67), (70, 81)]), "§3");
     }
 
     #[test]

@@ -1069,10 +1069,13 @@ impl<'a> Reader<'a> {
             quality::flag_amount_columns(&mut t);
         }
         quality::round_zeros(&mut t);
-        let left_out = quality::drop_noise(&mut t, |w| {
+        quality::space_after_section_sign(&mut t, reading);
+        let mut left_out = quality::drop_noise(&mut t, |w| {
             let long = w.chars().count() >= 4 && dictionary.as_ref().is_some_and(|d| d.contains(w));
             long || (!w.is_empty() && self.p.corrections.lines().any(|r| r.split_once('=').is_some_and(|(_, v)| v.trim_start_matches('>').trim() == w)))
         });
+        // Only now: a page that is mostly hard to read must still look like one above.
+        left_out += quality::drop_unseen(&mut t, &pg.img);
         self.res.words += left_out;
         self.res.uncertain_words += left_out;
         if left_out > 0 {

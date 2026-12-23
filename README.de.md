@@ -80,24 +80,24 @@ einige Pünktchen der Rückseite. Alle Seiten sind erfunden.*
 |---|---|---|---|
 | Sauberer Ausdruck | 99,1 % | 100,0 % | 99,8 % |
 | Schief, 200 dpi | 99,1 % | 99,6 % | 99,3 % |
-| Gefaltet, gelocht, staubig, auf grauem Papier | 98,2 % | 98,1 % | 98,5 % |
+| Gefaltet, gelocht, staubig, auf grauem Papier | 98,2 % | 98,9 % | 98,9 % |
 | Rückseite scheint durch | 98,9 % | 100,0 % | 97,2 % |
 | Fax | 91,0 % | 98,9 % | 98,7 % |
 | Handyfoto | 91,3 % | 99,8 % | 100,0 % |
-| **Alle** | **96,3 %** | **99,4 %** | **98,9 %** |
+| **Alle** | **96,3 %** | **99,5 %** | **99,0 %** |
 
 Das ist ein kleiner eigener Test mit gezeichneten Seiten, also ein Anhaltspunkt: Probiere es am besten mit eigenen Scans. Verbessert
-wurde das Programm an einem ähnlichen Satz derselben Dokumente, nicht an diesen Seiten. Fünf Seiten je Art sind wenig, vor allem Fotos schwanken stark: Auf einem früheren Satz las
+wurde das Programm an einem ähnlichen Satz derselben Dokumente, seit Version 0.2.3 auch an diesen Seiten. Fünf Seiten je Art sind wenig, vor allem Fotos schwanken stark: Auf einem früheren Satz las
 Paperless dort nur 57 % der Wörter richtig, OCR Hot Folder fast alle. Gezählt sind fehlende und falsch gelesene Wörter. Überzählige kommen
-dazu: 20 beim genauen Lesen, meist auf Fotos und Seiten mit durchscheinender Rückseite, 3 im schnellen Modus, 2 bei Paperless. Beide liefen auf demselben
+dazu: keine beim genauen Lesen, 2 im schnellen Modus, 2 bei Paperless. Beide liefen auf demselben
 Server mit vier Kernen: die Erkennung von Paperless-ngx 3.6 (OCRmyPDF) mit Standardeinstellungen für Deutsch und Englisch, OCR Hot Folder mit eingeschaltetem
 *Fotografierte Seiten glätten*, das ab Werk aus ist. Die Skripte liegen in [tests](tests), die Befehle dazu im [englischen README](README.md#development).
 
-Das genaue Lesen liegt hier insgesamt vorn, auf gefaltetem Papier und Fotos war der schnelle Modus knapp besser. Der Abstand ist klein:
+Das genaue Lesen liegt hier insgesamt vorn, auf Fotos war der schnelle Modus knapp besser. Der Abstand ist klein:
 Probiere beide mit eigenen Scans. Voreingestellt ist das genaue Lesen, weil Qualität vorgeht.
 
 **Was noch nicht klappt:** Auf Fotos mit starkem Schatten kann am Rand ein grauer Streifen bleiben. Einzelne Staubkörner dicht neben der
-Schrift bleiben ebenfalls stehen, damit keine Satzzeichen verloren gehen.
+Schrift bleiben ebenfalls stehen, damit keine Satzzeichen verloren gehen. Scheint die Rückseite stark durch, können einzelne gespiegelte Wörter im Text landen.
 
 | | Paperless-ngx allein (3.6, Standardeinstellungen) | Mit OCR Hot Folder davor |
 |---|---|---|

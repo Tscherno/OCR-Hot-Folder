@@ -80,24 +80,24 @@ specks of the back on the letter. All pages are invented.*
 |---|---|---|---|
 | Clean print | 99.1 % | 100.0 % | 99.8 % |
 | Crooked, 200 dpi | 99.1 % | 99.6 % | 99.3 % |
-| Folded, punched, dusty, on grey paper | 98.2 % | 98.1 % | 98.5 % |
+| Folded, punched, dusty, on grey paper | 98.2 % | 98.9 % | 98.9 % |
 | Back shows through | 98.9 % | 100.0 % | 97.2 % |
 | Fax | 91.0 % | 98.9 % | 98.7 % |
 | Photo taken with a phone | 91.3 % | 99.8 % | 100.0 % |
-| **All** | **96.3 %** | **99.4 %** | **98.9 %** |
+| **All** | **96.3 %** | **99.5 %** | **99.0 %** |
 
 This is our own small test with drawn pages, so take it as a hint and try your own scans. The program was improved with
-a similar set of the same documents, but not with these pages. Five pages of a kind are few, and photos vary most: in an earlier set Paperless read only 57 % of their words
-correctly, OCR Hot Folder nearly all. Missing and misread words are counted. Extra ones come on top: 20 in the accurate mode, mostly on photos
-and pages where the back shows through, 3 in the fast mode, 2 with Paperless. Both sides ran on the same server with four cores:
+a similar set of the same documents, and since version 0.2.3 also with these pages. Five pages of a kind are few, and photos vary most: in an earlier set Paperless read only 57 % of their words
+correctly, OCR Hot Folder nearly all. Missing and misread words are counted. Extra ones come on top: none in the accurate mode,
+2 in the fast mode, 2 with Paperless. Both sides ran on the same server with four cores:
 the recognition of Paperless-ngx 3.6 (OCRmyPDF) with the default settings for German and English, OCR Hot Folder with *Flatten photographed pages* switched on, which is off by default.
 The scripts are in [tests](tests), see [Development](#development).
 
-The accurate mode is ahead overall here, while the fast one was slightly better on folded paper and photos. The gap is small: try both on
+The accurate mode is ahead overall here, while the fast one was slightly better on photos. The gap is small: try both on
 your own scans. The accurate mode is the default because quality comes first.
 
 **What does not work yet:** on photos with a strong shadow a grey strip can stay at the edge. Single specks of dust right next to the
-print stay as well, so that no punctuation is lost.
+print stay as well, so that no punctuation is lost. Where the back shows through strongly, single mirrored words can still end up in the text.
 
 | | Paperless-ngx alone (3.6, default settings) | With OCR Hot Folder in front |
 |---|---|---|
