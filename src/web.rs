@@ -419,8 +419,8 @@ async fn put_settings(State(m): State<St>, Json(mut s): Json<Settings>) -> Respo
             "The address still contains hidden parts. Please enter it completely or leave it unchanged.",
             "Die Adresse enthält noch ausgeblendete Teile. Bitte ganz neu eingeben oder unverändert lassen."
         ));
-    } else if !address.is_empty() && !address.starts_with("http://") {
-        return problem(tr!("Only addresses that begin with http:// are possible.", "Möglich sind nur Adressen, die mit http:// beginnen."));
+    } else if !address.is_empty() && !["http://", "https://"].iter().any(|p| address.starts_with(p)) {
+        return problem(tr!("Only addresses that begin with http:// or https:// are possible.", "Möglich sind nur Adressen, die mit http:// oder https:// beginnen."));
     }
     match m.set_settings(s) {
         Ok(()) => Json(m.settings().masked()).into_response(),

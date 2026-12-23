@@ -41,6 +41,12 @@ pub fn next_start(s: &Start, after: DateTime<Local>) -> Option<DateTime<Local>> 
     None
 }
 
+/// Whether the start noted earlier has passed and still belongs to the schedule.
+pub fn missed(s: &Start, noted: Option<i64>, now: DateTime<Local>) -> bool {
+    let Some(at) = noted.and_then(|n| Local.timestamp_opt(n, 0).single()) else { return false };
+    at <= now && next_start(s, at - chrono::Duration::seconds(1)) == Some(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +71,19 @@ mod tests {
         let s = Start { when: When::Monthly, month_day: 31, time: "09:00".into(), ..Start::default() };
         assert_eq!(next_start(&s, at(2026, 1, 31, 10)), Some(at(2026, 2, 28, 9)), "short months use their last day");
         assert_eq!(next_start(&s, at(2026, 2, 28, 10)), Some(at(2026, 3, 31, 9)));
+    }
+
+    #[test]
+    fn a_start_is_missed_only_if_it_was_planned() {
+        let mut s = Start { when: When::Weekly, time: "09:00".into(), ..Start::default() };
+        let noted = Some(at(2026, 12, 22, 9).timestamp());
+        assert!(missed(&s, noted, at(2026, 12, 25, 8)));
+        assert!(!missed(&s, noted, at(2026, 12, 22, 8)), "still to come");
+        assert!(!missed(&s, None, at(2026, 12, 25, 8)));
+        s.time = "10:00".into();
+        assert!(!missed(&s, noted, at(2026, 12, 25, 8)), "the schedule was changed");
+        s.when = When::Arrival;
+        assert!(!missed(&s, noted, at(2026, 12, 25, 8)));
     }
 
     #[test]

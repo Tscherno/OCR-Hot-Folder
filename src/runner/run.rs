@@ -1,6 +1,7 @@
 //! One run of a task: work through the files of its folder, document by document.
 
 use super::*;
+use base64::Engine;
 use crate::engine::DocJob;
 use crate::sources::InputFile;
 
@@ -360,6 +361,7 @@ impl Manager {
             }
             // Single files saved for this task have taken numbers of their own.
             state.counter = state.counter.max(g.states.get(id).map_or(0, |s| s.counter));
+            state.next_start = g.states.get(id).and_then(|s| s.next_start);
             g.states.insert(id.to_string(), state);
             g.processed.insert(id.to_string(), processed);
             g.dirty.state |= !quiet;
@@ -386,7 +388,12 @@ impl Manager {
         }
         if !settings.webhook.is_empty() && result != RunResult::NothingDone {
             let body = serde_json::json!({ "task": task.name, "result": result, "text": text, "pages": pages, "files": files, "errors": errors, "warnings": warnings });
-            call_webhook(&settings.webhook, &body.to_string()).await;
+            let waits = [Duration::from_secs(5), Duration::from_secs(30)];
+            if let Err(e) = call_webhook(&settings.webhook, &body.to_string(), &waits).await {
+                let text = tr!("The notification could not be delivered ({e})", "Die Benachrichtigung konnte nicht zugestellt werden ({e})");
+                eprintln!("{}", i18n::warning(&text));
+                self.lock().notice(&task.name, text, "warn");
+            }
         }
     }
 
@@ -424,27 +431,126 @@ fn documents(i: &Input, files: Vec<InputFile>) -> Vec<Document> {
         .collect()
 }
 
-/// POST a small JSON message to an http:// address (no TLS).
-async fn call_webhook(url: &str, body: &str) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let Some(rest) = url.strip_prefix("http://") else { return };
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let path = if path.is_empty() { "/" } else { path };
-    let address = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
-    let send = async {
-        let mut s = tokio::net::TcpStream::connect(&address).await?;
-        let head = format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        s.write_all(head.as_bytes()).await?;
-        s.write_all(body.as_bytes()).await?;
-        // Some servers drop a request whose sender does not wait for the answer.
-        let _ = s.read(&mut [0u8; 256]).await?;
-        Ok::<_, std::io::Error>(())
-    };
-    match tokio::time::timeout(Duration::from_secs(10), send).await {
-        Ok(Ok(())) => {}
-        failed => {
-            let e = failed.err().map(|e| e.to_string()).unwrap_or_else(|| "I/O".into());
-            eprintln!("{}", i18n::warning(tr!("the notification to {host} failed ({e})", "die Benachrichtigung an {host} ist fehlgeschlagen ({e})")));
+/// POST a small JSON message, repeated twice if the other side does not answer or has a
+/// fault of its own (it may just be restarting). Returns what went wrong in the end.
+async fn call_webhook(url: &str, body: &str, waits: &[Duration]) -> Result<(), String> {
+    let mut waits = waits.iter();
+    loop {
+        let (to, text) = (url.to_string(), body.to_string());
+        let sent = tokio::task::spawn_blocking(move || post(&to, &text)).await.unwrap_or_else(|e| Err((e.to_string(), false)));
+        match (sent, waits.next()) {
+            (Ok(()), _) => return Ok(()),
+            (Err((_, true)), Some(wait)) => tokio::time::sleep(*wait).await,
+            (Err((e, _)), _) => return Err(e),
         }
+    }
+}
+
+/// The address without its login, and the login with `%40` and the like as the characters
+/// they stand for.
+fn split_login(url: &str) -> (String, Option<Vec<u8>>) {
+    let Some((scheme, rest)) = url.split_once("://") else { return (url.into(), None) };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some((login, host)) = rest[..end].rsplit_once('@') else { return (url.into(), None) };
+    let b = login.as_bytes();
+    let (mut plain, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let hex = |k: usize| b.get(k).and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                plain.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                plain.push(c);
+                i += 1;
+            }
+        }
+    }
+    (format!("{scheme}://{host}{}", &rest[end..]), Some(plain))
+}
+
+/// The error, and whether another try may help.
+fn post(url: &str, body: &str) -> Result<(), (String, bool)> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        // A redirected POST would arrive as a GET without its content.
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .build()
+        .into();
+    let (url, login) = split_login(url);
+    let mut request = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(login) = login {
+        request = request.header("Authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(login)));
+    }
+    let answer = request.send(body).map_err(|e| (e.to_string(), true))?;
+    let status = answer.status();
+    if status.is_success() { Ok(()) } else { Err((format!("HTTP {}", status.as_u16()), status.is_server_error() || status.as_u16() == 429)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers one request after the other with these status lines; returns what arrived.
+    async fn server(answers: &'static [&'static str]) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook/abc?x=1", l.local_addr().unwrap());
+        let seen = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for a in answers {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut got = String::new();
+                while !got.ends_with('}') {
+                    let mut b = [0u8; 1024];
+                    let n = s.read(&mut b).await.unwrap();
+                    assert!(n > 0, "incomplete: {got}");
+                    got.push_str(std::str::from_utf8(&b[..n]).unwrap());
+                }
+                s.write_all(format!("HTTP/1.1 {a}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                seen.push(got);
+            }
+            seen
+        });
+        (url, seen)
+    }
+
+    const WAITS: [Duration; 2] = [Duration::from_millis(5); 2];
+
+    #[tokio::test]
+    async fn a_notification_is_repeated_until_it_arrives() {
+        let (url, seen) = server(&["503 Busy", "200 OK"]).await;
+        call_webhook(&url, "{\"a\":1}", &WAITS).await.unwrap();
+        let seen = seen.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].starts_with("POST /hook/abc?x=1 HTTP/1.1\r\n") && seen[1].ends_with("{\"a\":1}"), "{}", seen[1]);
+        assert!(seen[1].to_lowercase().contains("content-type: application/json"));
+    }
+
+    #[tokio::test]
+    async fn a_login_in_the_address_is_sent() {
+        let (url, seen) = server(&["200 OK"]).await;
+        call_webhook(&url.replace("http://", "http://me:p%40ss@"), "{}", &[]).await.unwrap();
+        // "me:p@ss"
+        assert!(seen.await.unwrap()[0].to_lowercase().contains("authorization: basic bwu6cebzcw=="));
+        assert_eq!(split_login("https://host/a@b"), ("https://host/a@b".into(), None));
+        assert_eq!(split_login("https://u:1%@host"), ("https://host".into(), Some(b"u:1%".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_address_is_reported_at_once() {
+        for (answer, text) in [(&["404 Not Found"], "HTTP 404"), (&["302 Found"], "HTTP 302")] {
+            let (url, seen) = server(answer).await;
+            assert_eq!(call_webhook(&url, "{}", &WAITS).await.unwrap_err(), text);
+            assert_eq!(seen.await.unwrap().len(), 1);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", l.local_addr().unwrap());
+        drop(l);
+        assert!(call_webhook(&url, "{}", &WAITS).await.is_err(), "nobody listens");
     }
 }

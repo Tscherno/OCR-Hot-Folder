@@ -192,13 +192,65 @@ fn photo_corners(img: &RgbImage) -> Option<[Point; 4]> {
     let g = GrayImage::from_fn(w, h, |x, y| image::Luma([*small.get_pixel(x, y).0.iter().min().unwrap()]));
     // Prefer sharp steps. If internal text wins, repeat with a bias
     // towards the first clear transition from the outside.
-    photo_quad(&g, 0).or_else(|| photo_quad(&g, 50)).map(|p| {
-        p.map(|(x, y)| {
+    [0, 50].into_iter().filter_map(|bias| photo_quad(&g, bias)).find_map(|p| {
+        let p = p.map(|(x, y)| {
             (
                 ((x + 0.5) * width as f64 / w as f64 - 0.5).clamp(0., width as f64 - 1.),
                 ((y + 0.5) * height as f64 / h as f64 - 0.5).clamp(0., height as f64 - 1.),
             )
-        })
+        });
+        ends_at(img, &p).then_some(p)
+    })
+}
+
+/// Whether the sheet really ends at these edges: outside it has to be clearly darker than right
+/// inside. In a shadow a line of text or a dark table head can pass for an edge, but behind it
+/// there is paper again. Nor may the letterhead be a dark band: beside the sheet it looks
+/// different then.
+fn ends_at(img: &RgbImage, p: &[Point; 4]) -> bool {
+    let (w, h) = (img.width() as f64, img.height() as f64);
+    let reach = w.min(h) * 0.02;
+    let margin = w.min(h) * 0.08;
+    (0..4).all(|i| {
+        let ((ax, ay), (bx, by)) = (p[i], p[(i + 1) % 4]);
+        let len = (bx - ax).hypot(by - ay).max(1.);
+        // Clockwise from the top left: this points out of the sheet.
+        let (nx, ny) = ((by - ay) / len, (ax - bx) / len);
+        let at = |t: f64, d: f64| {
+            let (x, y) = (ax + (bx - ax) * t + nx * d, ay + (by - ay) * t + ny * d);
+            (x >= 0. && y >= 0. && x < w && y < h).then(|| img.get_pixel(x as u32, y as u32).0)
+        };
+        let usual = |along: &mut dyn Iterator<Item = f64>| {
+            let v: Vec<[u8; 3]> = along.flat_map(|t| [0.4, 0.7, 1.].map(|d| at(t, d * reach))).flatten().collect();
+            (v.len() >= 6).then(|| [0, 1, 2].map(|c| median(&mut v.iter().map(|p| p[c] as f64).collect::<Vec<_>>())))
+        };
+        let beside = usual(&mut (3..=12).map(|k| k as f64 / 12. * margin / len).flat_map(|t| [-t, 1. + t]));
+        let outside = usual(&mut (1..40).map(|j| j as f64 / 40.));
+        if beside.zip(outside).is_some_and(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 40.)) {
+            return false;
+        }
+        // The lightest stretch across the edge, so that neither print nor a speck counts.
+        let lightest = |t: f64, depth: f64| {
+            let steps = (depth.abs() / 2.).ceil().clamp(9., 40.);
+            let tones: Vec<[i32; 2]> = (0..=steps as u32)
+                .filter_map(|k| at(t, depth.signum() * reach * 0.2 + depth * 0.98 * k as f64 / steps))
+                .map(|v| [*v.iter().min().unwrap() as i32, (v[0] as i32 + 2 * v[1] as i32 + v[2] as i32) / 4])
+                .collect();
+            let run = (steps as usize / 8).clamp(1, tones.len().max(1));
+            tones
+                .windows(run)
+                .map(|s| [0, 1].map(|c| s.iter().map(|t| t[c]).sum::<i32>() / run as i32))
+                .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
+        };
+        let (mut seen, mut darker) = (0, 0);
+        for j in 1..40 {
+            let t = j as f64 / 40.;
+            if let (Some(out), Some(inside)) = (lightest(t, margin), lightest(t, -reach)) {
+                seen += 1;
+                darker += (0..2).any(|c| out[c] * 100 < inside[c] * 85) as i32;
+            }
+        }
+        darker * 10 >= seen * 6
     })
 }
 
@@ -286,7 +338,7 @@ fn proportions([a, b, c, d]: [Point; 4], (w, h): (u32, u32)) -> Option<(f64, f64
 /// Cut the sheet out of the picture and show it from straight above. Also gives how much nearer
 /// to the camera one side was than the other: from about 0.08 it was no scanner.
 pub fn rectify(img: &RgbImage) -> Option<(RgbImage, f64)> {
-    let [a, b, c, d] = corners(&imageops::grayscale(img)).or_else(|| photo_corners(img))?;
+    let [a, b, c, d] = corners(&imageops::grayscale(img)).filter(|p| ends_at(img, p)).or_else(|| photo_corners(img))?;
     let dist = |a: Point, b: Point| (a.0 - b.0).hypot(a.1 - b.1);
     let (mut width, mut height) = (dist(a, b).max(dist(c, d)), dist(a, d).max(dist(b, c)));
     // The side that was foreshortened is stretched, the other one keeps its pixels.
@@ -404,5 +456,49 @@ mod tests {
             }
         }
         assert!(rectify(&pic).is_none());
+    }
+
+    /// A letterhead across the whole sheet belongs to it, and a checked cloth is no paper.
+    #[test]
+    fn dark_letterhead_and_checked_cloth() {
+        let sheet = |x: u32, y: u32| (130..1140).contains(&x) && (140..1560).contains(&y);
+        let ink = |x: u32, y: u32| y > 420 && y < 1450 && (210..1060).contains(&x) && y % 40 < 12 && (x + y / 40 * 7) % 18 < 12;
+        for band in [80, 130, 190] {
+            let photo = RgbImage::from_fn(1276, 1700, |x, y| match (sheet(x, y), y < 140 + band) {
+                (false, _) => Rgb([95, 70, 50]),
+                (_, true) => Rgb([20, 60, 130]),
+                _ => Rgb([if ink(x, y) { 30 } else { 205 }; 3]),
+            });
+            if let Some((flat, _)) = rectify(&photo) {
+                assert!(flat.height() >= 1400, "{band}: {:?}", flat.dimensions());
+            }
+        }
+        let photo = RgbImage::from_fn(1276, 1700, |x, y| match sheet(x, y) {
+            true => Rgb([if ink(x, y) { 30 } else { 205 }; 3]),
+            _ if x % 50 < 5 || y % 50 < 5 => Rgb([200; 3]),
+            _ => Rgb([40, 50, 110]),
+        });
+        let flat = rectify(&photo).unwrap().0;
+        assert!((1000..1020).contains(&flat.width()) && (1410..1435).contains(&flat.height()), "{:?}", flat.dimensions());
+    }
+
+    /// Paper in a shadow: the first line of text that is light enough is no edge.
+    #[test]
+    fn shaded_sheet_is_kept_whole() {
+        // Darkest and lightest paper, where the shadow ends, and whether there is a table head.
+        for (from, to, end, bar) in [(115, 245, 1350, false), (120, 220, 350, false), (110, 220, 500, true)] {
+            let photo = RgbImage::from_fn(1000, 1400, |x, y| {
+                if !(50..950).contains(&x) || !(50..1350).contains(&y) {
+                    return Rgb([60, 45, 35]);
+                }
+                let line = y / 40;
+                let ink = (110..890).contains(&x) && y > 120 && y < 1280 && y % 40 < 14 && (x + line * 7) % 18 < 14;
+                let head = bar && (110..890).contains(&x) && (280..316).contains(&y);
+                Rgb([if head { 60 } else if ink { 30 } else { (from + (to - from) * (y - 50).min(end - 50) / (end - 50)) as u8 }; 3])
+            });
+            if let Some((flat, _)) = rectify(&photo) {
+                assert!(flat.width() >= 880 && flat.height() >= 1270, "{from} {to} {end}: {:?}", flat.dimensions());
+            }
+        }
     }
 }

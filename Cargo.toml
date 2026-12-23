@@ -1,6 +1,6 @@
 [package]
 name = "ocr-hotfolder"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 rust-version = "1.93"
 license = "MIT"
@@ -37,6 +37,8 @@ rayon = "1"
 # Uploads and downloads are streamed (already used by axum).
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+# The notification after a run (http and https).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 # File system events (watch.rs).

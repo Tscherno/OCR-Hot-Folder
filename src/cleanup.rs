@@ -22,6 +22,20 @@ struct Pass {
     gray_only: bool,
 }
 
+/// Where a printed rule runs, as in a table: unbroken, with both ends well inside the page.
+/// Folds and streaks run to the edge or fade out. Before and behind it there may be text.
+fn rule(dark: &[bool]) -> Option<std::ops::Range<usize>> {
+    let (len, run) = (dark.len(), (dark.len() / 40).max(12));
+    let solid = |s: &[bool]| s.iter().filter(|d| **d).count() * 10 >= s.len() * 8;
+    let starts = |s: &[bool]| s[0] && solid(s);
+    let Some(first) = dark.windows(run).position(starts) else { return None };
+    let Some(last) = dark.windows(run).rposition(|s| s[run - 1] && solid(s)).map(|i| i + run) else { return None };
+    let margin = len / 30;
+    let clean = |s: &[bool]| s.iter().filter(|d| **d).count() * 100 <= s.len() * 35;
+    let ends = first > margin && len - last > margin && last > first;
+    (ends && solid(&dark[first..last]) && clean(&dark[..first]) && clean(&dark[last..])).then_some(first..last)
+}
+
 /// Find and paint over thin lines that run through most of the page. Returns how many.
 fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -62,6 +76,29 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
         let b = i - 1;
         if b - a + 1 > p.max_width {
             continue;
+        }
+        // Any tone, and a little slant.
+        let dark = |j: usize| {
+            (a.saturating_sub(2).max(r)..=(b + 2).min(n - r - 1)).any(|i| {
+                let v = l[idx(i, j)] as i32;
+                v + p.diff < (l[idx(i - r, j)] as i32).min(l[idx(i + r, j)] as i32)
+            })
+        };
+        if let Some(run) = rule(&(0..len).map(dark).collect::<Vec<_>>()) {
+            // The fold of a small sheet ends inside the picture too, but its tone varies.
+            let run: Vec<usize> = run.collect();
+            let tones: Vec<u8> = run
+                .chunks_exact((len / 25).max(8).min(run.len()))
+                .map(|part| {
+                    let mut v: Vec<u8> = part.iter().map(|&j| (a.saturating_sub(2)..=(b + 2).min(n - 1)).map(|i| l[idx(i, j)]).min().unwrap()).collect();
+                    let middle = v.len() / 2;
+                    *v.select_nth_unstable(middle).1
+                })
+                .collect();
+            let even = tones.iter().max().unwrap() - tones.iter().min().unwrap() <= 45;
+            if !p.gray_only || even {
+                continue;
+            }
         }
         // A straight ruled box or a table has two endpoints inside the page.
         // Scanner glass streaks usually reach at least one paper edge. Be
@@ -1523,5 +1560,34 @@ mod output_clean_tests {
         let (rx, ry, bx, by) = align_color_components(&mut img);
         assert_eq!((rx, ry, bx, by), (2, 0, 0, 0));
         assert_eq!(img.get_pixel(31, 40).0, [0, 0, 0]);
+    }
+
+    /// The rule of a table ends inside the page, a fold runs across all of it.
+    #[test]
+    fn table_rules_stay_and_folds_go() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 61) as u8;
+        let mut img = RgbImage::from_pixel(1000, 1400, Rgb([255; 3]));
+        for x in 100..900u32 {
+            // A thin one that is a trifle crooked.
+            let y = 300 + (x - 100) * 3 / 800;
+            (y..y + 2).for_each(|y| img.put_pixel(x, y, Rgb([110; 3])));
+        }
+        for (y, from, to) in [(500, 90, 830), (900, 0, 1000)] {
+            for x in from..to {
+                (y..y + 3).for_each(|y| img.put_pixel(x, y, Rgb([100 + grain(x, y); 3])));
+            }
+        }
+        // The fold of a smaller sheet, light and dark by turns.
+        for x in 150..850u32 {
+            (1100..1103).for_each(|y| img.put_pixel(x, y, Rgb([if x / 60 % 2 == 0 { 100 } else { 195 }; 3])));
+        }
+        remove_fold_marks(&mut img);
+        repair_scan_lines(&mut img, "both", 70);
+        let left = |y: u32, from: u32, to: u32| (from..to).filter(|x| img.get_pixel(*x, y + 1)[0] < 200).count();
+        let thin = (100..900).filter(|x| (299..306).any(|y| img.get_pixel(*x, y)[0] < 200)).count();
+        assert!(thin > 780, "thin rule: {thin}");
+        assert!(left(500, 90, 830) > 700, "rule: {}", left(500, 90, 830));
+        assert!(left(1100, 150, 850) < 100, "small sheet: {}", left(1100, 150, 850));
+        assert!(left(900, 0, 1000) < 100, "fold: {}", left(900, 0, 1000));
     }
 }

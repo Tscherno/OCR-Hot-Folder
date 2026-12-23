@@ -26,7 +26,7 @@ server: no cloud, no account, no graphics card.
 2. **Input.** The service notices the new file and leaves it alone until it is complete. A scan that is still being
    transferred is never read halfway.
 3. **Processing.** This is where the time goes. The page is turned upright and straightened. Grey paper becomes white, fold
-   lines, streaks, dust and punch holes are removed as far as possible, and the paper size stays the same. Then every line is read from several
+   lines, streaks, dust and punch holes are removed as far as possible, and the paper size stays the same. Photographs and covers with hardly any text are left as they are. Then every line is read from several
    slightly different cut-outs, the readings vote, and the words are checked against word lists.
 4. **Output.** The finished PDF looks like the page, only cleaner, and has the text invisibly behind it. It
    appears in one piece in the folder that Paperless watches (`consume`).
@@ -192,7 +192,7 @@ named in `HF_MODELS_DIR`.
 | Step | What you choose |
 |---|---|
 | **Input** | The watched folder, and whether the scans are moved, kept or deleted afterwards |
-| **Start** | As soon as a file arrives, or at a fixed time on certain days |
+| **Start** | As soon as a file arrives, or at a fixed time on certain days. If the service was off then, it makes up for the start once |
 | **Processing** | Languages, accurate or fast reading, how much the page is cleaned up |
 | **Output** | One or more of PDF, Word, text and HTML, each with its folder and file name |
 

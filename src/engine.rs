@@ -451,6 +451,18 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
         if p.page == PageImage::Original {
             continue;
         }
+        if let Some(lines) = picture(pg, p, models) {
+            pg.notes.push(tr!("a picture, left as it is", "ein Bild, unverändert übernommen"));
+            // A caption tells which way is up.
+            if lines > 1 && pg.sheet.is_none() {
+                turn_upright(pg, models, |a| a != 0, true);
+            }
+            if let Some(s) = pg.sheet {
+                let img = std::mem::take(&mut pg.img);
+                pg.img = quality::resize_paper(img, &mut pg.dpi, quality::usual_sheet(s).unwrap_or(s));
+            }
+            continue;
+        }
         let paper = straighten(pg, p, models);
         if p.page == PageImage::Clean {
             clean(pg, p);
@@ -465,6 +477,28 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
         }
     }
     pages
+}
+
+/// Not a page but a portrait, a view or a cover: a lot of it is darker than paper with hardly a
+/// line of text, most of it is dark and in colour, or it is all in bright or perfectly even
+/// colours. Straightening and whitening would only spoil it. Gives the number of lines; None for a page.
+fn picture(pg: &Page, p: &Processing, models: &ocr::Models) -> Option<usize> {
+    let vivid = |img: &RgbImage| quality::colour_share(img, 150) >= 0.5 || quality::drawn(img);
+    if quality::dark_share(&pg.img) < 0.2 && !vivid(&pg.img) {
+        return None;
+    }
+    // Without the dark lid around a small sheet.
+    let inner = crop_page_edges(pg.img.clone());
+    let dark = quality::dark_share(&inner);
+    let vivid = vivid(&inner);
+    let most = if vivid || dark >= 0.55 && quality::colour_share(&inner, 40) >= 0.25 { 20 } else { 6 };
+    let lines = models.text_lines(&inner).filter(|n| (vivid || dark >= 0.2) && *n < most)?;
+    if !vivid && dark < 0.55 && quality::shaded(&inner) {
+        return None;
+    }
+    // A note on a dark table.
+    let note = p.flatten && crate::perspective::rectify(&pg.img).is_some();
+    (!note).then_some(lines)
 }
 
 fn blank_note(label: &str) -> String {
@@ -1323,6 +1357,43 @@ mod tests {
 
     fn scan(img: RgbImage, dpi: f32) -> Page {
         Page { img, dpi, measured: true, sheet: None, text: None, label: "1".into(), notes: vec![] }
+    }
+
+    #[test]
+    fn pictures_are_no_paper() {
+        let models = ocr::models().unwrap();
+        // A round, shaded "head" and dark "clothes" in front of a light wall.
+        let portrait = RgbImage::from_fn(800, 1000, |x, y| {
+            let (dx, dy) = (x as f32 - 400., y as f32 - 350.);
+            let r = (dx * dx + dy * dy).sqrt();
+            image::Rgb(if r < 220. { [200 - (r / 4.) as u8, 150 - (r / 4.) as u8, 120] } else if y > 560 + x.abs_diff(400) / 4 { [30, 40, 70 + (x / 16) as u8] } else { [245; 3] })
+        });
+        let p = Processing { flatten: true, page: PageImage::Clean, ..Default::default() };
+        let page = prepare(scan(portrait.clone(), 150.), &p, &models, &mut vec![]).remove(0);
+        assert!(page.img == portrait, "{:?}", page.notes);
+        let cover = RgbImage::from_fn(600, 800, |x, y| image::Rgb(if x < 150 && y > 500 { [0; 3] } else { [213, 255, 0] }));
+        let page = prepare(scan(cover.clone(), 150.), &p, &models, &mut vec![]).remove(0);
+        assert!(page.img == cover, "{:?}", page.notes);
+        // The front page of a manual, grey getting lighter towards the bottom.
+        let manual = RgbImage::from_fn(600, 800, |x, y| image::Rgb([if y > 760 && x % 20 < 9 { 40 } else { (180 + y / 13) as u8 }; 3]));
+        let page = prepare(scan(manual.clone(), 150.), &p, &models, &mut vec![]).remove(0);
+        assert!(page.img == manual, "{:?}", page.notes);
+        // A dark photo of a printed page is one to clean.
+        let print = quality::tests::printed_page(|_| 0.);
+        let dark = RgbImage::from_fn(print.width(), print.height(), |x, y| image::Rgb(print.get_pixel(x, y).0.map(|v| (v as u32 * (300 + y) / 2200) as u8)));
+        assert!(picture(&scan(dark.clone(), 150.), &p, &models).is_none());
+        // Nor is it in the warm light of a lamp, or a short note on the dark lid of a scanner.
+        let warm = RgbImage::from_fn(dark.width(), dark.height(), |x, y| {
+            let v = dark.get_pixel(x, y)[0] as u32;
+            image::Rgb([v as u8, (v * 215 / 255) as u8, (v * 170 / 255) as u8])
+        });
+        assert!(picture(&scan(warm, 150.), &p, &models).is_none());
+        let hand = RgbImage::from_fn(1240, 1754, |x, y| image::Rgb([if y > 300 && y < 420 && y % 60 < 20 && x % 20 < 12 { 30 } else { (if x + y / 3 < 700 { 140 } else { 215 }) + (x * 7919 + y * 104_729) as u8 % 5 }; 3]));
+        assert!(quality::dark_share(&hand) > 0.2);
+        assert!(picture(&scan(hand, 150.), &p, &models).is_none(), "a shadow over a short note");
+        let mut note = RgbImage::from_pixel(1240, 1754, image::Rgb([20; 3]));
+        imageops::replace(&mut note, &RgbImage::from_pixel(1040, 1476, image::Rgb([245; 3])), 0, 0);
+        assert!(picture(&scan(note, 150.), &Processing::default(), &models).is_none());
     }
 
     /// The sheet keeps its size wherever the picture tells it.

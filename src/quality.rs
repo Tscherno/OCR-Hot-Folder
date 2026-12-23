@@ -185,6 +185,60 @@ pub fn plausible_text(s: &str) -> bool {
     letters >= 20 && letters * 2 >= count && bad * 50 <= count && !(tokens >= 16 && singles * 5 > tokens * 4)
 }
 
+/// Share of the page that is clearly darker than its paper, print aside: that hardly
+/// darkens an area of a hundredth of the page's side.
+pub fn dark_share(img: &RgbImage) -> f32 {
+    let g = imageops::grayscale(&imageops::thumbnail(img, 100, 100));
+    let mut v = g.into_raw();
+    v.sort_unstable();
+    let paper = v[v.len() * 9 / 10] as f32;
+    v.partition_point(|t| (*t as f32) < 0.7 * paper) as f32 / v.len() as f32
+}
+
+/// A page drawn by a computer, much of it in grey or colour: without any grain at all, which
+/// neither a scan nor a photo is.
+pub fn drawn(img: &RgbImage) -> bool {
+    let g = imageops::grayscale(img);
+    let (w, h, side) = (g.width() as usize, g.height() as usize, 16);
+    let (mut all, mut toned, mut even) = (0, 0, 0);
+    for y in (0..(h + 1).saturating_sub(side)).step_by(side) {
+        for x in (0..(w + 1).saturating_sub(side)).step_by(side) {
+            let rows = || (y..y + side).map(|y| &g.as_raw()[y * w + x..y * w + x + side]);
+            let mean = rows().flatten().map(|v| *v as usize).sum::<usize>() / (side * side);
+            all += 1;
+            if (60..240).contains(&mean) {
+                toned += 1;
+                even += rows().all(|r| r.iter().all(|v| *v == r[0])) as usize;
+            }
+        }
+    }
+    toned * 10 >= all * 4 && even * 2 >= toned.max(1)
+}
+
+/// Most of what is dark on the page is only shaded paper: evenly grey, and not very dark.
+pub fn shaded(img: &RgbImage) -> bool {
+    let small = imageops::thumbnail(img, 100, 100);
+    let tone = |p: &Rgb<u8>| (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
+    let mut v: Vec<f32> = small.pixels().map(tone).collect();
+    v.sort_by(f32::total_cmp);
+    let paper = v[v.len() * 9 / 10];
+    let (mut dark, mut shade) = (0, 0);
+    for (x, y, p) in small.enumerate_pixels().filter(|(.., p)| tone(p) < 0.7 * paper) {
+        dark += 1;
+        let next = small.get_pixel((x + 1).min(small.width() - 1), (y + 1).min(small.height() - 1));
+        let grey = p.0.iter().max().unwrap() - p.0.iter().min().unwrap() < 30;
+        shade += (grey && tone(p) > 0.35 * paper && (tone(p) - tone(next)).abs() < 0.06 * paper) as usize;
+    }
+    shade * 10 >= dark.max(1) * 7
+}
+
+/// Share of the page whose colour is stronger than `least`. Coloured paper has up to 120.
+pub fn colour_share(img: &RgbImage, least: u8) -> f32 {
+    let small = imageops::thumbnail(img, 100, 100);
+    let strong = |p: &&Rgb<u8>| p.0.iter().max().unwrap() - p.0.iter().min().unwrap() > least;
+    small.pixels().filter(strong).count() as f32 / small.pixels().len() as f32
+}
+
 pub fn photo(img: &RgbImage) -> bool {
     let (mut n, mut colored, mut mid, mut light) = (0, 0, 0, 0);
     for p in img.pixels().step_by(43) {
@@ -281,6 +335,7 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
             }
         }
     }
+    keep_grainy_fields(&bg, &mut field, nx, ny);
     bridge_dark_spots(&mut bg, nx, ny);
     let noise = ocr::noise_level(img);
     let gain = if (90..213).contains(&black) { (208. / (255 - black) as f32).clamp(1., 2.8) } else { 1. };
@@ -322,6 +377,55 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
         }
     }
     (black as u8, (gain * 10.).round() as u8)
+}
+
+/// Shaded fields that a scanner made grainy: about one tone, and nearly everywhere at their rim
+/// the tone changes all of a sudden. A shadow fades out on at least one side, and a small sheet
+/// of grey paper is larger than a field.
+fn keep_grainy_fields(bg: &[f32], field: &mut [bool], nx: usize, ny: usize) {
+    let mut seen = field.to_vec();
+    for start in 0..bg.len() {
+        if seen[start] || !(145. ..240.).contains(&bg[start]) {
+            continue;
+        }
+        seen[start] = true;
+        let mut part = vec![start];
+        let (mut k, mut rim, mut sharp, mut lighter, mut at_edge) = (0, 0, 0, 0, false);
+        while k < part.len() {
+            let i = part[k];
+            let (x, y) = (i % nx, i / nx);
+            k += 1;
+            for (u, v) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if u >= nx || v >= ny {
+                    at_edge = true;
+                    continue;
+                }
+                let j = v * nx + u;
+                if (bg[j] - bg[start]).abs() <= 9. {
+                    if !seen[j] {
+                        seen[j] = true;
+                        part.push(j);
+                    }
+                } else {
+                    rim += 1;
+                    sharp += ((bg[j] - bg[i]).abs() > 18.) as usize;
+                    lighter += (bg[j] - bg[i] > 18.) as usize;
+                }
+            }
+        }
+        let side = |of: fn(usize, usize) -> usize| {
+            let v = || part.iter().map(|i| of(*i, nx));
+            v().max().unwrap() - v().min().unwrap() + 1
+        };
+        // A narrow one could be a piece of a fold's shadow, which goes on at its ends.
+        let narrow = side(|i, nx| i % nx).min(side(|i, nx| i / nx)) <= 2;
+        if narrow && sharp < rim {
+            continue;
+        }
+        if !at_edge && part.len() >= 6 && part.len() * 8 <= bg.len() && sharp * 10 >= rim * 9 && lighter * 3 >= rim {
+            part.iter().for_each(|i| field[*i] = true);
+        }
+    }
 }
 
 /// Tiles without any paper, no more than three each way: a punch hole on a dark lid, a blot.
@@ -2155,5 +2259,44 @@ pub(crate) mod tests {
         p.lines = vec![row("Ware 2 neu Anzahl 2 kg"); 6];
         reading_order(&mut p);
         assert_eq!(p.lines.len(), 6);
+    }
+
+    /// A shaded table cell stays grey even if the scanner made it grainy; a shadow goes.
+    #[test]
+    fn grainy_shaded_cells_stay_grey() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 25) as u8;
+        let mut img = RgbImage::from_fn(1240, 1754, |x, y| {
+            // The second one is a row of usual height.
+            let cell = (600..1000).contains(&x) && ((800..950).contains(&y) || (1200..1236).contains(&y));
+            // Fades out all around.
+            let r = (x as f32 - 350.).hypot(y as f32 - 450.);
+            Rgb([if cell { 195 + grain(x, y) } else { (205. + r / 4.).min(255.) as u8 }; 3])
+        });
+        level(&mut img, 150.);
+        let mean = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            let n = (x1 - x0) * (y1 - y0);
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| img.get_pixel(x, y)[0] as u32).sum::<u32>() / n
+        };
+        for (x, y) in [(610, 810), (800, 870), (960, 910), (700, 1203), (900, 1203)] {
+            let m = mean(x, y, x + 30, y + 30);
+            assert!(m < 220, "{x} {y}: {m}");
+        }
+        // Tiles along the shadow of a fold that is deeper here and there; a row of a table.
+        let fields = |ends: f32| {
+            let tone = |i: usize| match (i / 59, i % 59) {
+                (40, 10..=31) => 222.,
+                (40, _) => ends,
+                _ => 253.,
+            };
+            let mut field = vec![false; 59 * 84];
+            keep_grainy_fields(&(0..field.len()).map(tone).collect::<Vec<_>>(), &mut field, 59, 84);
+            field.iter().filter(|f| **f).count()
+        };
+        assert_eq!((fields(210.), fields(253.)), (0, 22));
+        // A small sheet of grey paper under a white lid is no field.
+        let mut slip = RgbImage::from_fn(1240, 1754, |x, y| Rgb([if (100..900).contains(&x) && (100..1100).contains(&y) { 215 + grain(x, y) / 2 } else { 255 }; 3]));
+        level(&mut slip, 150.);
+        assert!(slip.get_pixel(500, 600)[0] > 245, "{}", slip.get_pixel(500, 600)[0]);
+        assert!(mean(300, 400, 450, 500) > 245, "shadow: {}", mean(300, 400, 450, 500));
     }
 }

@@ -130,6 +130,13 @@ struct Inner {
 }
 
 impl Inner {
+    /// What was planned before a task was changed or switched is not made up for.
+    fn forget_start(&mut self, id: &str) {
+        if let Some(s) = self.states.get_mut(id) {
+            self.dirty.state |= s.next_start.take().is_some();
+        }
+    }
+
     fn task(&self, id: &str) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
     }
@@ -669,6 +676,7 @@ impl Manager {
             g.dirty.tasks = true;
             let r = g.rt.entry(t.id.clone()).or_default();
             (r.next_run, r.look_at, r.trouble, r.pending, r.again) = (None, None, None, 0, 0);
+            g.forget_start(&t.id);
         }
         self.save_checked()?;
         Ok(t)
@@ -754,6 +762,7 @@ impl Manager {
                 let r = rt.entry(id.to_string()).or_default();
                 (r.next_run, r.look_at, r.not_before, r.trouble) = (None, None, None, None);
                 (r.pending, r.again) = (0, 0);
+                g.forget_start(id);
             }
         }
         if !on {
@@ -956,16 +965,25 @@ impl Manager {
             let now = Local::now();
             let clock = Instant::now();
             let mut due = Vec::new();
-            let Inner { tasks, rt, states, processed, settings, .. } = &mut *g;
+            let Inner { tasks, rt, states, processed, settings, dirty, .. } = &mut *g;
             for t in tasks.iter().filter(|t| t.enabled) {
                 let r = rt.entry(t.id.clone()).or_default();
                 if t.start.when != When::Arrival {
-                    if r.next_run.is_some_and(|next| now >= next) && !r.running && !r.queued {
-                        due.push(t.id.clone());
+                    let state = states.entry(t.id.clone()).or_default();
+                    let is_due = match r.next_run {
+                        Some(next) => now >= next,
+                        // The service was off at the planned time.
+                        None => schedule::missed(&t.start, state.next_start, now),
+                    };
+                    if is_due && !r.running && !r.queued {
+                        due.push((t.id.clone(), state.next_start));
                         r.next_run = None;
                     }
                     if r.next_run.is_none() {
                         r.next_run = schedule::next_start(&t.start, now);
+                        let planned = r.next_run.map(|d| d.timestamp());
+                        dirty.state |= state.next_start != planned;
+                        state.next_start = planned;
                     }
                     continue;
                 }
@@ -981,8 +999,12 @@ impl Manager {
                 let known = processed.get(&t.id).cloned().unwrap_or_default();
                 look.push((t.clone(), r.watcher.clone(), known, held, Duration::from_secs(settings.settle_secs)));
             }
-            for id in due {
-                if self.enqueue(&mut g, &id, false).is_err() {
+            for (i, (id, _)) in due.iter().enumerate() {
+                if self.enqueue(&mut g, id, false).is_err() {
+                    // Not started: made up for after the restart this needs.
+                    for (id, at) in &due[i..] {
+                        g.states.entry(id.clone()).or_default().next_start = *at;
+                    }
                     return;
                 }
             }
@@ -996,6 +1018,9 @@ impl Manager {
                     start.push((id, r.cancel.clone()));
                 }
             }
+        }
+        if self.storage().is_err() {
+            self.save();
         }
         for (task, watcher, known, held, settle) in look {
             let me = self.clone();

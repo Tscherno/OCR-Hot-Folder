@@ -625,3 +625,45 @@ fn uploads_are_checked_before_they_are_received() {
     assert!(fresh.path.parent().unwrap().is_dir(), "an upload in progress stays");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[tokio::test]
+async fn a_start_missed_while_the_service_was_off_is_made_up_for_once() {
+    let d = temp_dir("missed");
+    let noted = |m: &Manager, id: &str| m.lock().states[id].next_start;
+    let mut t = task(&d, "Weekly");
+    t.start = Start { when: When::Weekly, time: "09:00".into(), ..Start::default() };
+    let m = Manager::load(d.clone()).unwrap();
+    let id = m.store(t).unwrap().id;
+    m.set_enabled(&id, true).unwrap();
+    m.tick();
+    let next = noted(&m, &id).expect("noted");
+    assert!(next > Local::now().timestamp() && !m.is_running(&id));
+    assert!(read(d.join("state.json")).contains(&next.to_string()), "saved at once");
+
+    // Off since before the start of a week ago.
+    let past = schedule::next_start(&m.get(&id).unwrap().start, Local::now() - chrono::Duration::days(7)).unwrap().timestamp();
+    let long_off = |m: Arc<Manager>| {
+        let mut g = m.lock();
+        g.states.get_mut(&id).unwrap().next_start = Some(past);
+        g.dirty.state = true;
+        drop(g);
+        m.save();
+    };
+    long_off(m);
+    let m = Manager::load(d.clone()).unwrap();
+    m.tick();
+    assert!(m.is_running(&id), "made up for");
+    until(&m, || !m.is_running(&id)).await;
+    assert_eq!(noted(&m, &id), Some(next), "the run keeps the new time");
+    m.tick();
+    assert!(!m.is_running(&id), "only once");
+
+    // Switched off meanwhile: what was planned then no longer counts.
+    m.set_enabled(&id, false).unwrap();
+    long_off(m);
+    let m = Manager::load(d.clone()).unwrap();
+    m.set_enabled(&id, true).unwrap();
+    m.tick();
+    assert!(!m.is_running(&id));
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -439,6 +439,9 @@ pub struct TaskState {
     pub last_run_files: usize,
     pub last_run_pages: usize,
     pub last_log: Option<String>,
+    /// The start by the schedule that is waited for (seconds since 1970). If it has passed
+    /// when the service starts, it was missed and is made up for.
+    pub next_start: Option<i64>,
     /// Only read from the state.json of old versions. The keys of processed files are kept in
     /// the SQLite database.
     #[serde(skip_serializing)]

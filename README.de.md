@@ -26,7 +26,7 @@ Server: keine Cloud, kein Konto, keine Grafikkarte.
 2. **Eingang.** Der Dienst bemerkt die neue Datei und rührt sie erst an, wenn sie vollständig ist. Ein Scan, der noch
    übertragen wird, wird nie halb gelesen.
 3. **Verarbeitung.** Hier steckt die Zeit. Die Seite wird aufrecht gedreht und gerade gerichtet. Graues Papier wird weiß, Falzlinien,
-   Streifen, Staub und die Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Dann wird jede Zeile aus mehreren leicht
+   Streifen, Staub und die Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Echte Fotos und Titelblätter mit wenig Text bleiben unverändert. Dann wird jede Zeile aus mehreren leicht
    unterschiedlichen Ausschnitten gelesen, die Ergebnisse stimmen ab, und Wortlisten prüfen die Wörter.
 4. **Ausgabe.** Das fertige PDF sieht aus wie die Seite, nur sauberer, und trägt den Text unsichtbar dahinter. Es
    erscheint in einem Stück in dem Ordner, den Paperless überwacht (`consume`).
@@ -192,7 +192,7 @@ unter `HF_MODELS_DIR` liegen.
 | Schritt | Was du wählst |
 |---|---|
 | **Eingang** | Den überwachten Ordner und ob die Scans danach verschoben werden, liegen bleiben oder gelöscht werden |
-| **Start** | Sobald eine Datei eintrifft oder zu einer festen Uhrzeit an bestimmten Tagen |
+| **Start** | Sobald eine Datei eintrifft oder zu einer festen Uhrzeit an bestimmten Tagen. War der Dienst da aus, wird der Start einmal nachgeholt |
 | **Verarbeitung** | Sprachen, genaues oder schnelles Lesen, wie stark die Seite gesäubert wird |
 | **Ausgabe** | PDF, Word, Text und HTML, auch mehrere, jeweils mit Ordner und Dateiname |
 

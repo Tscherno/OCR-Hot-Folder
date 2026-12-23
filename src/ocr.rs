@@ -184,13 +184,38 @@ impl Default for OcrParams {
     }
 }
 
+/// A model that pages can do without. Loaded when it is first needed; a failure is said once
+/// and tried again with the next page, so a missing file can be put in place at any time.
+struct Extra {
+    name: &'static str,
+    model: OnceLock<Model>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Extra {
+    fn new(name: &'static str) -> Self {
+        Extra { name, model: OnceLock::new(), failed: Default::default() }
+    }
+
+    fn get(&self, dir: &std::path::Path) -> Option<&Model> {
+        if self.model.get().is_none() {
+            match load(dir, self.name) {
+                Ok(m) => drop(self.model.set(m)),
+                Err(e) if !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) => eprintln!("{}", crate::i18n::warning(e)),
+                Err(_) => {}
+            }
+        }
+        self.model.get()
+    }
+}
+
 pub struct Models {
     det_fast: Model,
-    det_thorough: OnceLock<Result<Model, String>>,
+    det_thorough: Extra,
     rec: Model,
     dict: Vec<String>,
-    orientation: OnceLock<Result<Model, String>>,
-    unwarp: OnceLock<Result<Model, String>>,
+    orientation: Extra,
+    unwarp: Extra,
     dir: PathBuf,
 }
 
@@ -232,11 +257,11 @@ pub fn models() -> Result<Arc<Models>, String> {
         .collect();
     let m = Arc::new(Models {
         det_fast: load(&dir, "det_v3.onnx")?,
-        det_thorough: OnceLock::new(),
+        det_thorough: Extra::new("det_v5.onnx"),
         rec: load(&dir, "latin_rec.onnx")?,
         dict,
-        orientation: OnceLock::new(),
-        unwarp: OnceLock::new(),
+        orientation: Extra::new("docori_PP-LCNet_x1_0_doc_ori.onnx"),
+        unwarp: Extra::new("uvdoc.onnx"),
         dir,
     });
     *loaded = Some(m.clone());
@@ -484,7 +509,7 @@ fn never_invent_line_from_individual_votes() {
 impl Models {
     fn det_model(&self, thorough: bool) -> &Model {
         if thorough {
-            if let Ok(m) = self.det_thorough.get_or_init(|| load(&self.dir, "det_v5.onnx")) {
+            if let Some(m) = self.det_thorough.get(&self.dir) {
                 return m;
             }
         }
@@ -658,9 +683,14 @@ impl Models {
         Ok(Line { words, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, role: LineRole::Body, vertical: 0 })
     }
 
+    /// Number of places with text, on a quick look.
+    pub fn text_lines(&self, img: &RgbImage) -> Option<usize> {
+        self.detect(img, &OcrParams { max_side: 960, thorough: false, ..Default::default() }).ok().map(|b| b.len())
+    }
+
     /// Page orientation: 0, 90, 180 or 270 degrees the page is turned.
     pub fn orientation(&self, img: &RgbImage) -> Option<u32> {
-        let m = self.orientation.get_or_init(|| load(&self.dir, "docori_PP-LCNet_x1_0_doc_ori.onnx")).as_ref().ok()?;
+        let m = self.orientation.get(&self.dir)?;
         let (w, h) = img.dimensions();
         let s = 256.0 / w.min(h) as f32;
         let r = imageops::resize(img, ((w as f32 * s) as u32).max(224), ((h as f32 * s) as u32).max(224), imageops::FilterType::Triangle);
@@ -678,7 +708,7 @@ impl Models {
     /// Straighten curved text lines and perspective (trapezoid) distortion with the
     /// document unwarping model (UVDoc, outputs the corrected image). None when missing.
     pub fn unwarp(&self, img: &RgbImage) -> Option<RgbImage> {
-        let m = self.unwarp.get_or_init(|| load(&self.dir, "uvdoc.onnx")).as_ref().ok()?;
+        let m = self.unwarp.get(&self.dir)?;
         let (w, h) = img.dimensions();
         let n = (w * h) as usize;
         let mut v = vec![0f32; 3 * n];

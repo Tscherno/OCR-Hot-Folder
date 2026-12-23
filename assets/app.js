@@ -1042,7 +1042,7 @@ const preferences = {
       ${section(t("Load"), t("How much of the computer the service may use."), html`
         ${amount("cores", t("Processor cores for reading text"), 0, 256, "", html`<span id="system">${t("0 chooses a careful number by itself.")}</span> ${t("Takes effect after the next start of the service.")}`)}
         ${amount("parallel", t("Documents at the same time"), 1, 16, "", t("One is right for most computers. Each further one needs up to 2 GB of memory."))}`)}
-      ${section(t("Notification"), t("For home automation and other programs."), field("webhook", t("Address that is called after every run"), textInput("webhook", 'placeholder="http://"'), t("It receives the result as JSON. Leave it empty if you do not need it.")))}
+      ${section(t("Notification"), t("For home automation and other programs."), field("webhook", t("Address that is called after every run"), textInput("webhook", 'placeholder="https://"'), t("It receives the result as JSON. Leave it empty if you do not need it.")))}
       <footer class="save"><p class="problem" data-problem="" role="alert"></p><button type="button" class="primary" data-do="saveSettings">${t("Save")}</button></footer>
       <p class="note">OCR Hot Folder ${initial.version}</p></form>`);
     this.fill();
