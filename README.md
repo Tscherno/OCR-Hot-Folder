@@ -1,20 +1,134 @@
 # OCR Hot Folder
 
-Watches folders for scans and saves every document as a searchable PDF, Word, text or HTML file.
-Everything runs on your own computer or server: no cloud, no account, no other OCR program.
+**Scan into one folder, get clean and searchable documents out of another.** Made as the step between your scanner and
+[Paperless-ngx](https://docs.paperless-ngx.com), and just as useful without it. Everything runs on your own computer or
+server: no cloud, no account, no graphics card.
 
 *[Deutsche Anleitung](README.de.md)*
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/workflow-en-dark.svg">
+  <img src="docs/workflow-en.svg" width="100%" alt="The way of a page: the scanner saves it into the input folder, OCR Hot Folder straightens, cleans and reads it, the searchable PDF lands in the output folder, and Paperless-ngx takes it from there.">
+</picture>
+
+> [!IMPORTANT]
+> **Built for quality, not for speed.** A page takes about 10 seconds on four processor cores, because every line is read
+> at least twice, a difficult one five times or more, and the readings are compared. You scan a document once and search for it for years, so the time goes into
+> the result. Nobody has to wait for it: the service works in the background with low priority. If you are in a
+> hurry, there is a fast mode with about 2 seconds per page.
+
+[From the scanner to Paperless](#from-the-scanner-to-paperless) | [Compared with Paperless alone](#compared-with-paperless-alone) |
+[Start with Docker](#start-with-docker) | [Unraid](#unraid) | [Settings](#settings-of-the-service)
+
+## From the scanner to Paperless
+
+1. **Scan to folder.** The scanner or office printer saves into a network folder, as almost all of them can. Paper in, button pressed, done.
+2. **Input.** The service notices the new file and leaves it alone until it is complete. A scan that is still being
+   transferred is never read halfway.
+3. **Processing.** This is where the time goes. The page is turned upright and straightened. Grey paper becomes white, fold
+   lines, streaks, dust and the shadows of punch holes are removed as far as possible, and the paper size stays the same. Then every line is read from several
+   slightly different cut-outs, the readings vote, and the words are checked against word lists.
+4. **Output.** The finished PDF looks like the page, only cleaner, and has the text invisibly behind it. It
+   appears in one piece in the folder that Paperless watches (`consume`).
+5. **Paperless-ngx** picks it up, uses the text for searching and matching, and files the document.
+
+The original scan is kept in a folder of your choice. A scan that cannot be read goes into another one instead of getting lost.
+
+### Connect it to Paperless-ngx
+
+First [install the service](#start-with-docker). Then enter the folder of the scanner and the `consume` folder of Paperless in
+`docker-compose.yml` and run `docker compose up -d` again. On [Unraid](#unraid) both are fields of the template.
+
+```yaml
+    volumes:
+      - ./data:/data
+      - /mnt/scans:/scans                  # the scanner saves into /mnt/scans/input
+      - /mnt/paperless/consume:/consume    # the consume folder of Paperless-ngx
+```
+
+Then create a task:
+
+| Field | Entry |
+|---|---|
+| Watched folder | `/scans/input` |
+| Folder for processed scans | `/scans/processed` |
+| Folder for scans that fail | `/scans/failed` |
+| Output | PDF, saved in `/consume` |
+
+* **Let Paperless keep the text.** Leave `PAPERLESS_OCR_MODE` at its default (`auto`, called `skip` in version 2). Paperless then
+  uses the text that is already in the PDF; only documents with hardly any text (up to 50 characters) are read again by version 3. With `force` or `redo` it would read the page again and replace that text.
+* **Same owner.** Paperless deletes a file from `consume` after the import. Run both with the same user: `HF_UID` and `HF_GID` here,
+  `USERMAP_UID` and `USERMAP_GID` there. This user must also be allowed to write in the folder of the scans, because finished
+  scans are moved from there.
+* **Photos too?** Switch on *Flatten photographed pages* in the task. It is off at first because it takes longer.
+
+## Compared with Paperless alone
+
+Paperless-ngx is a great archive and has text recognition of its own: OCRmyPDF with Tesseract. On clean prints
+it reads almost as well and is quicker. The extra step pays off in two ways: photos and faxes are read far more reliably, and
+most pages look much tidier in the archive.
+
+![A photographed contract and a letter with the back showing through: as they came in, in the archive of Paperless, and after OCR Hot Folder](docs/before-after.jpg)
+
+*Left: the scan. Middle: the archive copy of Paperless-ngx. Right: the result of OCR Hot Folder with “Flatten
+photographed pages” switched on. The pages are cropped at the bottom. A strip of shadow has stayed at the edge of the photo and a few
+specks of the back on the letter. All pages are invented.*
+
+**Words read correctly** on 30 invented pages in German and English, five for each kind:
+
+| Page | Paperless-ngx alone | With OCR Hot Folder | in the fast mode |
+|---|---|---|---|
+| Clean print | 98.9 % | 99.6 % | 99.4 % |
+| Crooked, 200 dpi | 99.4 % | 99.3 % | 99.4 % |
+| Folded, punched, dusty, on grey paper | 96.9 % | 97.4 % | 98.5 % |
+| Back shows through | 99.6 % | 99.4 % | 98.9 % |
+| Fax | 89.7 % | 98.3 % | 98.0 % |
+| Photo taken with a phone | 56.7 % | 99.8 % | 99.8 % |
+| **All** | **90.2 %** | **99.0 %** | **99.0 %** |
+
+This is our own small test with drawn pages, so take it as a hint and try your own scans. Only missing and
+misread words count. Extra ones do not: the accurate mode added a few meaningless letters on four of the five photos and on three of the
+five pages where the back shows through, the fast mode fewer. Both sides ran on the same server with four cores:
+the recognition of Paperless-ngx 3.6 (OCRmyPDF) with the default settings for German and English, OCR Hot Folder with *Flatten photographed pages* switched on, which is off by default.
+The scripts are in [tests](tests), see [Development](#development).
+
+On these drawn pages the fast mode is level with the accurate one, on folded paper even ahead. Thirty pages are too few to decide
+between the two: try both on your own scans. The accurate mode is the default because quality comes first.
+
+**What does not work yet:** black punch holes from scanners with a dark lid stay visible, and so does some dust on very grainy paper.
+
+| | Paperless-ngx alone (3.6, default settings) | With OCR Hot Folder in front |
+|---|---|---|
+| **Reading** | Tesseract, one pass | PaddleOCR models (PP-OCRv5), up to five readings of every line vote, doubtful lines are read again, word lists |
+| **Look of the page** | Straightened, otherwise as scanned. The cleaning by `unpaper` only helps the recognition | Straightened, white paper, far fewer folds, streaks and dust |
+| **Photos and curved book pages** | Stay as they are | Can be flattened and get their paper size back |
+| **Blank back sides** | Stay in the document | Left out |
+| **Double pages of a book** | Stay together | Can be split |
+| **Doubtful documents** | Are filed like all others | Can be held back until you have looked at them |
+| **Other formats** | PDF | Also Word, text and HTML, for example into a second folder |
+| **Seconds per page** | about 6 | about 10, or 2 in the fast mode |
+
+Flattening, splitting, holding back and further formats are switched on in the task, the rest works from the start.
+
+**When Paperless alone is enough:** if you mostly file clean prints and PDFs made on a computer, if you do not mind how a scan looks
+in the archive, or if you need languages other than those in Latin script. Tesseract knows over a hundred. Polish and other languages
+with many letters of their own are read less reliably here.
+
+## What it does
+
 ![Overview with three tasks](docs/overview.png)
 
-* **Drop and forget.** A scan placed in a watched folder is read, cleaned up, saved and moved away.
-* **Finds text by itself.** Neural networks for Latin script (German, English, French, Spanish and more) are built in and run
-  on the processor. No graphics card is needed. Languages with many letters of their own, such as Polish, are read less
-  reliably.
-* **Cleans the page.** Straightens it and removes grey paper, fold lines, punch holes, streaks and dust. The paper size stays the same.
+* **Drop and forget.** A scan placed in a watched folder is read, cleaned up, saved and moved away. Several tasks can watch
+  different folders, each with its own settings.
+* **PDF, Word, text and HTML**, also several at once. PDFs can be archive files (PDF/A), grey instead of coloured or protected by a password.
+* **Try it out first.** The editor shows the first page of a scan before and after, with the recognised text.
 * **Careful with your files.** A file is read only once it is complete, results appear only when they are
   finished, and a broken scan is set aside instead of being lost.
 * **English and German** web page, usable on a phone, with a password. It starts in the language of the browser.
+
+The idea comes from the *Hot Folder* of ABBYY FineReader: a folder that turns every scan into a finished document.
+OCR Hot Folder brings this to your own server, in a container and with a web page. It is an independent
+project, not affiliated with ABBYY or the Paperless-ngx project. ABBYY and FineReader are trademarks of their owner.
 
 ## Start with Docker
 
@@ -47,8 +161,9 @@ below, all that are marked with *:
    wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/OCR-Hot-Folder/main/unraid/ocr-hotfolder.xml
    ```
 
-2. In the Docker tab choose *Add Container*, then the template *ocr-hotfolder*. Enter a password and the folder with
-   your scans, then *Apply*. On a server with fewer than four processor cores first lower `--cpus=4` under *Extra Parameters*
+2. In the Docker tab choose *Add Container*, then the template *ocr-hotfolder*. Enter a password, the folder with
+   your scans and, if you use Paperless-ngx, its `consume` folder (called `/consume` in the tasks), then *Apply*. The container runs as
+   user 99 and group 100, so set `USERMAP_UID=99` and `USERMAP_GID=100` in Paperless. On a server with fewer than four processor cores first lower `--cpus=4` under *Extra Parameters*
    (advanced view).
 
 *WebUI* opens the page, *Edit* changes port, password and folders, and *Update* installs a new version.
@@ -129,6 +244,10 @@ cargo test --release
 python -m pip install -r tests/requirements.txt
 python tests/samples.py samples                                   # draws 27 invented scans and 3 broken files
 HF_PASSWORD=... python tests/check_samples.py samples http://127.0.0.1:8080
+python tests/samples_fresh.py fresh                               # 30 more pages, for the comparison with Paperless
+HF_PASSWORD=... python tests/check_samples.py fresh http://127.0.0.1:8080 --flatten
+docker run --rm --network none -v "$PWD/tests:/tests:ro" -v "$PWD/fresh:/fresh:ro" --entrypoint python3 \
+    ghcr.io/paperless-ngx/paperless-ngx /tests/compare_paperless.py /fresh
 bash tests/login_smoke.sh target/release/ocr-hotfolder            # login of the real program
 ```
 

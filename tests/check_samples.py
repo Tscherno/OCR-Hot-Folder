@@ -59,7 +59,7 @@ task["name"] = "Check of the samples"
 task["processing"].update(accuracy="fast" if args.fast else "accurate", splitSpreads=True, redoPdfText=False)
 task["outputs"] = [dict(task["outputs"][0], format=f, name="{name}") for f in ("pdf", "docx", "txt", "html")]
 task = ask("POST", "/api/tasks", task)
-found_all = known_all = seconds = page_count = 0
+found_all = known_all = seconds = page_count = surplus = 0
 faults = []
 try:
     for scan in sorted(p for p in args.folder.iterdir() if p.suffix != ".txt" and args.only in p.name):
@@ -102,6 +102,7 @@ try:
         found = known.total() - lost.total()
         found_all, known_all = found_all + found, known_all + known.total()
         seconds, page_count = seconds + job["seconds"], page_count + job["pages"]
+        surplus += max(0, more.total() - lost.total())
         share = 100 * found / known.total()
         print(f"{scan.name:48}{share:8.1f}%{job['seconds']:7.1f} s  {len(kind['pdf']) // 1024:6} KB"
               + (f"  missing: {' '.join(list(lost.elements())[:12])}" if lost else "") + (f"  wrong or extra: {' '.join(list(more.elements())[:12])}" if more else ""))
@@ -109,7 +110,7 @@ finally:
     ask("DELETE", f"/api/tasks/{task['id']}")
 if known_all:
     share = 100 * found_all / known_all
-    print(f"\n{found_all} of {known_all} words ({share:.2f} %), {seconds / max(page_count, 1):.1f} seconds per page")
+    print(f"\n{found_all} of {known_all} words ({share:.2f} %), {seconds / max(page_count, 1):.1f} seconds per page, {surplus} words too many")
     if not args.only and share < args.least:
         faults.append(f"only {share:.2f} % of the words were found")
 for fault in faults:

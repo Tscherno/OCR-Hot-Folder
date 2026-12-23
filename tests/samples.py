@@ -44,7 +44,7 @@ ein Guthaben von 128,47 Euro, das wir in den nächsten Tagen auf Ihr Konto
 
 Ihr neuer monatlicher Abschlag beträgt ab dem 1. April 86,00 Euro. Wenn Sie
 Fragen haben, erreichen Sie uns montags bis freitags von 8 bis 18 Uhr unter der
-Telefonnummer 0341 555 0198.
+Telefonnummer 030 23125 198.
 
 Mit freundlichen Grüßen
 

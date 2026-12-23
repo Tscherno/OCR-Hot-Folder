@@ -1,20 +1,134 @@
 # OCR Hot Folder
 
-Überwacht Ordner und speichert jeden Scan als durchsuchbares PDF, als Word-, Text- oder HTML-Datei.
-Alles läuft auf dem eigenen Rechner oder Server: keine Cloud, kein Konto, kein weiteres OCR-Programm.
+**In einen Ordner scannen, saubere und durchsuchbare Dokumente aus einem anderen holen.** Gemacht als Schritt zwischen Scanner und
+[Paperless-ngx](https://docs.paperless-ngx.com), aber auch ohne Paperless nützlich. Alles läuft auf dem eigenen Rechner oder
+Server: keine Cloud, kein Konto, keine Grafikkarte.
 
 *[English version](README.md)*
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/workflow-de-dark.svg">
+  <img src="docs/workflow-de.svg" width="100%" alt="Der Weg einer Seite: Der Scanner legt sie in den Eingangsordner, OCR Hot Folder richtet sie gerade, säubert und liest sie, das durchsuchbare PDF landet im Ausgabeordner, und von dort übernimmt es Paperless-ngx.">
+</picture>
+
+> [!IMPORTANT]
+> **Auf Qualität optimiert, nicht auf Geschwindigkeit.** Eine Seite dauert auf vier Prozessorkernen etwa 10 Sekunden, denn jede
+> Zeile wird mindestens zweimal gelesen, eine schwierige fünfmal und öfter, und die Ergebnisse werden verglichen. Ein Dokument scannst du einmal und suchst es
+> jahrelang, deshalb steckt die Zeit im Ergebnis. Warten muss darauf niemand: Der Dienst arbeitet im Hintergrund mit niedriger
+> Priorität. Wer es eilig hat, nimmt den schnellen Modus mit etwa 2 Sekunden pro Seite.
+
+[Vom Scanner zu Paperless](#vom-scanner-zu-paperless) | [Vergleich mit Paperless allein](#vergleich-mit-paperless-allein) |
+[Mit Docker starten](#mit-docker-starten) | [Unraid](#unraid) | [Einstellungen](#einstellungen-des-dienstes)
+
+## Vom Scanner zu Paperless
+
+1. **Scan to Folder.** Der Scanner oder das Multifunktionsgerät speichert in einen Netzwerkordner, das können fast alle. Papier einlegen, Knopf drücken, fertig.
+2. **Eingang.** Der Dienst bemerkt die neue Datei und rührt sie erst an, wenn sie vollständig ist. Ein Scan, der noch
+   übertragen wird, wird nie halb gelesen.
+3. **Verarbeitung.** Hier steckt die Zeit. Die Seite wird aufrecht gedreht und gerade gerichtet. Graues Papier wird weiß, Falzlinien,
+   Streifen, Staub und Schatten der Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Dann wird jede Zeile aus mehreren leicht
+   unterschiedlichen Ausschnitten gelesen, die Ergebnisse stimmen ab, und Wortlisten prüfen die Wörter.
+4. **Ausgabe.** Das fertige PDF sieht aus wie die Seite, nur sauberer, und trägt den Text unsichtbar dahinter. Es
+   erscheint in einem Stück in dem Ordner, den Paperless überwacht (`consume`).
+5. **Paperless-ngx** holt es ab, nutzt den Text für Suche und Zuordnung und legt das Dokument ab.
+
+Der Originalscan bleibt in einem Ordner deiner Wahl erhalten. Ein Scan, der sich nicht lesen lässt, kommt in einen eigenen Ordner und geht nicht verloren.
+
+### Mit Paperless-ngx verbinden
+
+Zuerst [den Dienst installieren](#mit-docker-starten). Dann den Ordner des Scanners und den `consume`-Ordner von Paperless in die
+`docker-compose.yml` eintragen und `docker compose up -d` noch einmal ausführen. Unter [Unraid](#unraid) sind beide Felder der Vorlage.
+
+```yaml
+    volumes:
+      - ./data:/data
+      - /mnt/scans:/scans                  # der Scanner speichert in /mnt/scans/input
+      - /mnt/paperless/consume:/consume    # der consume-Ordner von Paperless-ngx
+```
+
+Dann eine Aufgabe anlegen:
+
+| Feld | Eintrag |
+|---|---|
+| Überwachter Ordner | `/scans/input` |
+| Ordner für verarbeitete Scans | `/scans/processed` |
+| Ordner für fehlgeschlagene Scans | `/scans/failed` |
+| Ausgabe | PDF, gespeichert in `/consume` |
+
+* **Paperless soll den Text behalten.** `PAPERLESS_OCR_MODE` auf dem Standard lassen (`auto`, in Version 2 `skip`). Dann nutzt
+  Paperless den Text, der schon im PDF steht; nur Dokumente mit kaum Text (bis 50 Zeichen) liest Version 3 trotzdem neu. Mit `force` oder `redo` würde es die Seite neu lesen und diesen Text ersetzen.
+* **Gleicher Benutzer.** Paperless löscht eine Datei nach dem Import aus `consume`. Beide sollten deshalb unter demselben Benutzer laufen:
+  hier `HF_UID` und `HF_GID`, dort `USERMAP_UID` und `USERMAP_GID`. Dieser Benutzer muss auch im Ordner der Scans schreiben dürfen, denn fertige
+  Scans werden von dort verschoben.
+* **Auch Fotos?** Dann in der Aufgabe *Fotografierte Seiten glätten* einschalten. Das ist anfangs aus, weil es länger dauert.
+
+## Vergleich mit Paperless allein
+
+Paperless-ngx ist ein großartiges Archiv und bringt eine eigene Texterkennung mit: OCRmyPDF mit Tesseract. Saubere
+Ausdrucke liest sie fast genauso gut und schneller. Der zusätzliche Schritt lohnt sich aus zwei Gründen: Fotos und Faxe werden viel
+zuverlässiger gelesen, und die meisten Seiten sehen im Archiv deutlich ordentlicher aus.
+
+![Ein fotografierter Vertrag und ein Brief mit durchscheinender Rückseite: im Original, im Archiv von Paperless und nach OCR Hot Folder](docs/before-after.jpg)
+
+*Links: der Scan. Mitte: die Archivfassung von Paperless-ngx. Rechts: das Ergebnis von OCR Hot Folder mit eingeschaltetem
+„Fotografierte Seiten glätten“. Die Seiten sind unten abgeschnitten. Am Rand des Fotos ist ein Streifen Schatten geblieben, auf dem Brief
+einige Pünktchen der Rückseite. Alle Seiten sind erfunden.*
+
+**Richtig gelesene Wörter** auf 30 erfundenen Seiten in Deutsch und Englisch, fünf je Art:
+
+| Seite | Paperless-ngx allein | Mit OCR Hot Folder | im schnellen Modus |
+|---|---|---|---|
+| Sauberer Ausdruck | 98,9 % | 99,6 % | 99,4 % |
+| Schief, 200 dpi | 99,4 % | 99,3 % | 99,4 % |
+| Gefaltet, gelocht, staubig, auf grauem Papier | 96,9 % | 97,4 % | 98,5 % |
+| Rückseite scheint durch | 99,6 % | 99,4 % | 98,9 % |
+| Fax | 89,7 % | 98,3 % | 98,0 % |
+| Handyfoto | 56,7 % | 99,8 % | 99,8 % |
+| **Alle** | **90,2 %** | **99,0 %** | **99,0 %** |
+
+Das ist ein kleiner eigener Test mit gezeichneten Seiten, also ein Anhaltspunkt: Probiere es am besten mit eigenen Scans. Gezählt sind nur
+fehlende und falsch gelesene Wörter, überzählige nicht: Auf vier der fünf Fotos und auf drei der fünf Seiten mit durchscheinender Rückseite
+hat das genaue Lesen einige sinnlose Buchstaben hinzugefügt, der schnelle Modus weniger. Beide liefen auf demselben
+Server mit vier Kernen: die Erkennung von Paperless-ngx 3.6 (OCRmyPDF) mit Standardeinstellungen für Deutsch und Englisch, OCR Hot Folder mit eingeschaltetem
+*Fotografierte Seiten glätten*, das ab Werk aus ist. Die Skripte liegen in [tests](tests), die Befehle dazu im [englischen README](README.md#development).
+
+Auf diesen gezeichneten Seiten liegt der schnelle Modus gleichauf mit dem genauen, bei gefaltetem Papier sogar vorn. Dreißig Seiten sind zu
+wenig für eine Entscheidung: Probiere beide mit eigenen Scans. Voreingestellt ist das genaue Lesen, weil Qualität vorgeht.
+
+**Was noch nicht klappt:** Schwarze Lochungen aus Scannern mit dunklem Deckel bleiben sichtbar, ebenso etwas Staub auf sehr körnigem Papier.
+
+| | Paperless-ngx allein (3.6, Standardeinstellungen) | Mit OCR Hot Folder davor |
+|---|---|---|
+| **Lesen** | Tesseract, ein Durchgang | Modelle von PaddleOCR (PP-OCRv5), bis zu fünf Lesungen je Zeile stimmen ab, unsichere Zeilen werden noch einmal gelesen, Wortlisten |
+| **Aussehen der Seite** | Gerade gerichtet, sonst wie gescannt. Die Säuberung mit `unpaper` hilft nur der Erkennung | Gerade, weißes Papier, deutlich weniger Falze, Streifen und Staub |
+| **Fotos und gewölbte Buchseiten** | Bleiben, wie sie sind | Lassen sich glätten und bekommen ihr Papierformat zurück |
+| **Leere Rückseiten** | Bleiben im Dokument | Werden weggelassen |
+| **Doppelseiten eines Buchs** | Bleiben zusammen | Lassen sich teilen |
+| **Zweifelhafte Dokumente** | Werden abgelegt wie alle anderen | Lassen sich zurückhalten, bis du sie angesehen hast |
+| **Weitere Formate** | PDF | Auch Word, Text und HTML, zum Beispiel in einen zweiten Ordner |
+| **Sekunden pro Seite** | etwa 6 | etwa 10, im schnellen Modus 2 |
+
+Glätten, Teilen, Zurückhalten und weitere Formate schaltest du in der Aufgabe ein, alles andere ist von Anfang an aktiv.
+
+**Wann Paperless allein genügt:** wenn du vor allem saubere Ausdrucke und am Computer erstellte PDFs ablegst, wenn dir das Aussehen
+der Scans im Archiv egal ist oder wenn du Sprachen ohne lateinische Schrift brauchst. Tesseract kennt über hundert Sprachen. Polnisch und andere
+Sprachen mit vielen eigenen Buchstaben liest OCR Hot Folder weniger zuverlässig.
+
+## Was es kann
+
 ![Übersicht mit drei Aufgaben](docs/overview.png)
 
-* **Ablegen genügt.** Ein Scan im überwachten Ordner wird gelesen, gesäubert, gespeichert und weggeräumt.
-* **Liest Text selbst.** Neuronale Netze für lateinische Schrift (Deutsch, Englisch, Französisch, Spanisch und mehr) sind eingebaut
-  und laufen auf dem Prozessor. Eine Grafikkarte ist nicht nötig. Sprachen mit vielen eigenen Buchstaben, etwa Polnisch, werden
-  weniger zuverlässig gelesen.
-* **Säubert die Seite.** Richtet sie gerade und entfernt graues Papier, Falzlinien, Lochung, Streifen und Staub. Das Papierformat bleibt erhalten.
+* **Ablegen genügt.** Ein Scan im überwachten Ordner wird gelesen, gesäubert, gespeichert und weggeräumt. Mehrere Aufgaben können
+  verschiedene Ordner überwachen, jede mit eigenen Einstellungen.
+* **PDF, Word, Text und HTML**, auch mehrere zugleich. PDFs gibt es auch als Archivdatei (PDF/A), in Graustufen oder mit Kennwort.
+* **Erst ausprobieren.** Der Editor zeigt die erste Seite eines Scans vorher und nachher samt erkanntem Text.
 * **Vorsichtig mit deinen Dateien.** Gelesen wird eine Datei erst, wenn sie vollständig ist. Ergebnisse erscheinen erst, wenn
   sie fertig sind. Ein kaputter Scan wird beiseitegelegt und geht nicht verloren.
 * **Weboberfläche auf Deutsch und Englisch**, auch fürs Handy, mit Passwort. Sie startet in der Sprache des Browsers.
+
+Die Idee stammt vom *Hot Folder* in ABBYY FineReader: ein Ordner, der aus jedem Scan ein fertiges Dokument macht.
+OCR Hot Folder bringt das auf den eigenen Server, im Container und mit Weboberfläche. Es ist ein eigenständiges Projekt
+und steht in keiner Verbindung zu ABBYY oder dem Projekt Paperless-ngx. ABBYY und FineReader sind Marken ihres Inhabers.
 
 ## Mit Docker starten
 
@@ -47,8 +161,9 @@ heißen sie dann `/scans/...`. In die Datei `.env` gehören diese Einträge und 
    wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/OCR-Hot-Folder/main/unraid/ocr-hotfolder.xml
    ```
 
-2. Im Docker-Tab *Container hinzufügen* und die Vorlage *ocr-hotfolder* wählen. Passwort und Ordner mit den Scans eintragen,
-   dann *Anwenden*. Auf einem Server mit weniger als vier Prozessorkernen vorher unter *Extra Parameters* (erweiterte Ansicht)
+2. Im Docker-Tab *Container hinzufügen* und die Vorlage *ocr-hotfolder* wählen. Passwort, Ordner mit den Scans und,
+   falls du Paperless-ngx nutzt, dessen `consume`-Ordner eintragen (in den Aufgaben heißt er `/consume`), dann *Anwenden*. Der Container läuft als
+   Benutzer 99 und Gruppe 100, in Paperless also `USERMAP_UID=99` und `USERMAP_GID=100` setzen. Auf einem Server mit weniger als vier Prozessorkernen vorher unter *Extra Parameters* (erweiterte Ansicht)
    `--cpus=4` verringern.
 
 *WebUI* öffnet die Seite, *Bearbeiten* ändert Port, Passwort und Ordner, und *Update* installiert eine neue Version.
