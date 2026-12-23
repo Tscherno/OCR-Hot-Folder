@@ -983,7 +983,7 @@ mod tests {
     }
 
     fn word(text: &str, x0: f32, y0: f32) -> Word {
-        Word { text: text.into(), x0, y0, x1: x0 + 30.0 * text.chars().count() as f32, y1: y0 + 40.0, conf: 1.0, bold: false, check_number: false, evidence: Vec::new() }
+        Word { text: text.into(), x0, y0, x1: x0 + 30.0 * text.chars().count() as f32, y1: y0 + 40.0, conf: 1.0, bold: false, check_number: false, foreign: false, evidence: Vec::new() }
     }
 
     fn page_text(lines: &[&[&str]]) -> PageText {

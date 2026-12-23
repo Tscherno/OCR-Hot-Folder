@@ -78,6 +78,9 @@ const INK: u8 = 165;
 const COLOUR: u8 = 22;
 /// Largest dot taken for dust, in mm. A full stop of 12 point print has 0.5.
 const DUST: f32 = 0.8;
+/// More dots than this are the grain of the paper. It is ignored once fewer than STRAY are left.
+const TEXTURE: usize = 30_000;
+const STRAY: usize = 1_500;
 
 struct Sheet {
     w: usize,
@@ -91,6 +94,8 @@ struct Sheet {
     cell: i32,
     cols: i32,
     mm: f32,
+    /// Darker than this belongs to a piece: PIECE, less on grainy paper.
+    cut: u8,
 }
 
 /// Visit 8-connected groups of `m`; `f(group pixels, [x0, y0, x1, y1])`.
@@ -170,7 +175,28 @@ impl Sheet {
             });
             window(&area, w, h, 2 * r + 1, 0.0)
         };
-        let m: Vec<bool> = l.iter().map(|v| *v < PIECE).collect();
+        // The grain of recycled paper would stick to everything that lies on it.
+        // Dots of a printed picture are coloured or dark.
+        let darker = |cut: u8| l.iter().map(|v| *v < cut).collect::<Vec<bool>>();
+        let dots = |m: &[bool], faintest: u8| {
+            let mut n = 0;
+            groups(m, w, h, |g, b| {
+                let small = (b[2] - b[0]).max(b[3] - b[1]) as f32 <= DUST * mm;
+                n += (small && g.iter().all(|i| l[*i] >= faintest && chroma[*i] <= 2 * COLOUR && !shade[*i])) as usize;
+            });
+            n
+        };
+        let mut m = darker(PIECE);
+        let mut cut = PIECE;
+        if dots(&m, INK) > TEXTURE {
+            for c in [216, 196, 176, 156] {
+                let fewer = darker(c);
+                if dots(&fewer, 0) <= STRAY {
+                    (m, cut) = (fewer, c);
+                    break;
+                }
+            }
+        }
         let mut label = vec![0u32; w * h];
         let mut pieces: Vec<Piece> = Vec::new();
         let mut vals = Vec::new();
@@ -208,7 +234,7 @@ impl Sheet {
                 }
             }
         }
-        Sheet { w, h, l, chroma, shade, label, pieces, grid, cell, cols, mm }
+        Sheet { w, h, l, chroma, shade, label, pieces, grid, cell, cols, mm, cut }
     }
 
     /// Is there a remaining piece (for which `f` holds) within rx/ry of piece k?
@@ -398,21 +424,68 @@ impl Sheet {
         hits.len()
     }
 
+    /// On grainy paper pale print is in no piece, but around it the page is darker than elsewhere.
+    fn pale_print(&self) -> impl Fn(&Piece) -> bool + '_ {
+        let (w, h, mm) = (self.w, self.h, self.mm);
+        let grain = self.cut < PIECE;
+        // Sums of the darkness and the number of the pixels outside the pieces and their soft rims.
+        let mut sum = vec![(0u32, 0u32); if grain { (w + 1) * (h + 1) } else { 0 }];
+        if grain {
+            let taken: Vec<bool> = self.label.iter().map(|k| *k > 0).collect();
+            let rim = window(&taken, w, h, (0.2 * mm).ceil() as usize, 0.0);
+            for y in 0..h {
+                let mut row = (0u32, 0u32);
+                for x in 0..w {
+                    if !rim[y * w + x] {
+                        row = (row.0 + (255 - self.l[y * w + x]) as u32, row.1 + 1);
+                    }
+                    let up = sum[y * (w + 1) + x + 1];
+                    sum[(y + 1) * (w + 1) + x + 1] = (up.0.wrapping_add(row.0), up.1 + row.1);
+                }
+            }
+        }
+        let (rx, ry) = ((2.0 * mm) as usize, (1.5 * mm) as usize);
+        let mean = move |x: f32, y: f32| {
+            let (x, y) = (x as usize, y as usize);
+            let (x0, x1, y0, y1) = (x.saturating_sub(rx), (x + rx + 1).min(w), y.saturating_sub(ry), (y + ry + 1).min(h));
+            let at = |x: usize, y: usize| sum[y * (w + 1) + x];
+            let (a, b, c, d) = (at(x1, y1), at(x0, y0), at(x1, y0), at(x0, y1));
+            // The sums may run over, their difference does not.
+            let of = |a: u32, b: u32, c: u32, d: u32| a.wrapping_add(b).wrapping_sub(c).wrapping_sub(d);
+            let n = of(a.1, b.1, c.1, d.1);
+            (n > 0).then(|| of(a.0, b.0, c.0, d.0) as f64 / n as f64)
+        };
+        let middle = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.)
+        };
+        let mut all: Vec<f64> = if grain {
+            (0..40 * 60).filter_map(|i| mean((i % 40) as f32 / 40. * w as f32, (i / 40) as f32 / 60. * h as f32)).collect()
+        } else {
+            vec![]
+        };
+        let usual = middle(&mut all);
+        let spread = middle(&mut all.iter().map(|v| (v - usual).abs()).collect());
+        let limit = usual + (6. * spread).max(2.);
+        move |p| grain && mean(p.cx(), p.cy()).is_some_and(|v| v > limit)
+    }
+
     /// Single dots away from any writing.
     fn specks(&mut self) -> usize {
         let mm = self.mm;
         let hits: Vec<usize> = (0..self.pieces.len())
             .filter(|k| self.pieces[*k].free() && self.pieces[*k].w().max(self.pieces[*k].h()) <= DUST * mm)
             .collect();
-        // So many are texture, not dust.
-        if hits.len() > 30_000 {
+        if hits.len() > TEXTURE {
             return 0;
         }
         let dot = |q: &Piece| q.w().max(q.h()) <= DUST * mm;
+        let pale = self.pale_print();
         let hits: Vec<usize> = hits
             .into_iter()
-            .filter(|k| !self.near(*k, 1.6 * mm, 1.2 * mm, |q| q.min <= 215 || !dot(q)) && !self.belongs(*k) && !self.in_series(*k))
+            .filter(|k| !self.near(*k, 1.6 * mm, 1.2 * mm, |q| q.min <= 215 || !dot(q)) && !self.belongs(*k) && !self.in_series(*k) && !pale(&self.pieces[*k]))
             .collect();
+        drop(pale);
         hits.iter().for_each(|k| self.pieces[*k].gone = true);
         hits.len()
     }
@@ -879,7 +952,7 @@ pub fn clean(img: &mut RgbImage, dpi: f32, o: Options) -> Report {
     // Take the soft rim of what goes along.
     let rim = window(&gone, w, h, 2, 0.0);
     for (i, p) in img.pixels_mut().enumerate() {
-        if gone[i] || (rim[i] && s.l[i] >= 200 && s.chroma[i] < COLOUR && !s.shade[i] && !s.near_ink(i, &gone)) {
+        if gone[i] || (rim[i] && s.l[i] >= s.cut.min(200) && s.chroma[i] < COLOUR && !s.shade[i] && !s.near_ink(i, &gone)) {
             *p = colour;
         }
     }
@@ -968,6 +1041,70 @@ mod tests {
         disk(&mut img, 640.0 + 472.0);
         assert_eq!(clean(&mut img, 150.0, ALL).holes, 2);
         assert!(img == clean_page);
+    }
+
+    /// Pale print on grainy paper is not in the pieces: its darkest dots are no dust.
+    #[test]
+    fn pale_print_on_grainy_paper_stays() {
+        let mut img = page();
+        for (x, y) in (0..206).flat_map(|x| (0..290).map(move |y| (x * 6 + 2, y * 6 + 2))) {
+            if !(130..700).contains(&x) {
+                rect(&mut img, x, y, 1, 1, [222, 205, 190][(x + y) as usize / 6 % 3]);
+            }
+        }
+        for k in 0..18 {
+            rect(&mut img, 760 + k * 11, 900, 3, 16, 185);
+            rect(&mut img, 760 + k * 11, 900, 8, 3, 185);
+            if k % 5 == 2 {
+                rect(&mut img, 760 + k * 11 + 1, 892, 3, 3, 140);
+            }
+        }
+        let before = img.clone();
+        clean(&mut img, 150.0, ALL);
+        for (x, y) in (755..965).flat_map(|x| (888..920).map(move |y| (x, y))) {
+            assert_eq!(img.get_pixel(x, y), before.get_pixel(x, y), "{x} {y}");
+        }
+    }
+
+    /// A coloured printed picture is no grain: a fold elsewhere is still removed.
+    #[test]
+    fn printed_picture_is_no_grain() {
+        let mut img = page();
+        for (x, y) in (0..250).flat_map(|x| (0..150).map(move |y| (120 + x * 4, 1050 + y * 4))) {
+            for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                img.put_pixel(x + a, y + b, Rgb([40, 150, 210]));
+            }
+        }
+        crease(&mut img, 900);
+        assert_eq!(clean(&mut img, 150.0, ALL).folds, 1);
+    }
+
+    /// Recycled paper: tens of thousands of faint dots, and dust among them.
+    #[test]
+    fn dust_on_grainy_paper() {
+        let mut img = page();
+        for (x, y) in (0..206).flat_map(|x| (0..290).map(move |y| (x * 6 + 2, y * 6 + 2))) {
+            if img.get_pixel(x, y).0[0] == 255 && !(130..700).contains(&x) {
+                rect(&mut img, x, y, 1 + (x + y) % 2, 1, [222, 205, 190][(x + y) as usize / 6 % 3]);
+            }
+        }
+        let before = img.clone();
+        for (x, y) in [(850, 700), (1003, 911), (920, 1402)] {
+            rect(&mut img, x, y, 3, 3, 120);
+        }
+        let hole = |x: u32, y: u32| [640, 1112].iter().any(|top| (x as f32 - 67.5).hypot(y as f32 - *top as f32 - 17.5) <= 17.5);
+        img.enumerate_pixels_mut().filter(|(x, y, _)| hole(*x, *y)).for_each(|(_, _, p)| *p = Rgb([60; 3]));
+        // A grain that touches things.
+        rect(&mut img, 84, 655, 9, 2, 222);
+        rect(&mut img, 853, 701, 5, 1, 222);
+        let r = clean(&mut img, 150.0, ALL);
+        assert_eq!((r.specks, r.holes), (3, 2));
+        for (x, y) in [(850, 700), (1003, 911), (920, 1402)] {
+            assert!(img.get_pixel(x + 1, y + 1).0[0] > 200);
+        }
+        let changed = img.pixels().zip(before.pixels()).filter(|(a, b)| a != b).count();
+        let hole_area = 2 * 48 * 48;
+        assert!(changed < 3 * 60 + hole_area, "{changed}: the paper and the print stay");
     }
 
     #[test]

@@ -26,7 +26,7 @@ server: no cloud, no account, no graphics card.
 2. **Input.** The service notices the new file and leaves it alone until it is complete. A scan that is still being
    transferred is never read halfway.
 3. **Processing.** This is where the time goes. The page is turned upright and straightened. Grey paper becomes white, fold
-   lines, streaks, dust and the shadows of punch holes are removed as far as possible, and the paper size stays the same. Then every line is read from several
+   lines, streaks, dust and punch holes are removed as far as possible, and the paper size stays the same. Then every line is read from several
    slightly different cut-outs, the readings vote, and the words are checked against word lists.
 4. **Output.** The finished PDF looks like the page, only cleaner, and has the text invisibly behind it. It
    appears in one piece in the folder that Paperless watches (`consume`).
@@ -65,37 +65,39 @@ Then create a task:
 ## Compared with Paperless alone
 
 Paperless-ngx is a great archive and has text recognition of its own: OCRmyPDF with Tesseract. On clean prints
-it reads almost as well and is quicker. The extra step pays off in two ways: photos and faxes are read far more reliably, and
+it reads almost as well and is quicker. The extra step pays off in two ways: photos and faxes are read clearly more reliably, and
 most pages look much tidier in the archive.
 
 ![A photographed contract and a letter with the back showing through: as they came in, in the archive of Paperless, and after OCR Hot Folder](docs/before-after.jpg)
 
 *Left: the scan. Middle: the archive copy of Paperless-ngx. Right: the result of OCR Hot Folder with “Flatten
-photographed pages” switched on. The pages are cropped at the bottom. A strip of shadow has stayed at the edge of the photo and a few
+photographed pages” switched on. The pages are cropped at the bottom. A grey strip of shadow has stayed at the top of the photo and a few
 specks of the back on the letter. All pages are invented.*
 
 **Words read correctly** on 30 invented pages in German and English, five for each kind:
 
 | Page | Paperless-ngx alone | With OCR Hot Folder | in the fast mode |
 |---|---|---|---|
-| Clean print | 98.9 % | 99.6 % | 99.4 % |
-| Crooked, 200 dpi | 99.4 % | 99.3 % | 99.4 % |
-| Folded, punched, dusty, on grey paper | 96.9 % | 97.4 % | 98.5 % |
-| Back shows through | 99.6 % | 99.4 % | 98.9 % |
-| Fax | 89.7 % | 98.3 % | 98.0 % |
-| Photo taken with a phone | 56.7 % | 99.8 % | 99.8 % |
-| **All** | **90.2 %** | **99.0 %** | **99.0 %** |
+| Clean print | 99.1 % | 100.0 % | 99.8 % |
+| Crooked, 200 dpi | 99.1 % | 99.6 % | 99.3 % |
+| Folded, punched, dusty, on grey paper | 98.2 % | 98.1 % | 98.5 % |
+| Back shows through | 98.9 % | 100.0 % | 97.2 % |
+| Fax | 91.0 % | 98.9 % | 98.7 % |
+| Photo taken with a phone | 91.3 % | 99.8 % | 100.0 % |
+| **All** | **96.3 %** | **99.4 %** | **98.9 %** |
 
-This is our own small test with drawn pages, so take it as a hint and try your own scans. Only missing and
-misread words count. Extra ones do not: the accurate mode added a few meaningless letters on four of the five photos and on three of the
-five pages where the back shows through, the fast mode fewer. Both sides ran on the same server with four cores:
+This is our own small test with drawn pages, so take it as a hint and try your own scans. The program was improved with
+a similar set of the same documents, but not with these pages. Five pages of a kind are few, and photos vary most: in an earlier set Paperless read only 57 % of their words
+correctly, OCR Hot Folder nearly all. Missing and misread words are counted. Extra ones come on top: 20 in the accurate mode, mostly on photos
+and pages where the back shows through, 3 in the fast mode, 2 with Paperless. Both sides ran on the same server with four cores:
 the recognition of Paperless-ngx 3.6 (OCRmyPDF) with the default settings for German and English, OCR Hot Folder with *Flatten photographed pages* switched on, which is off by default.
 The scripts are in [tests](tests), see [Development](#development).
 
-On these drawn pages the fast mode is level with the accurate one, on folded paper even ahead. Thirty pages are too few to decide
-between the two: try both on your own scans. The accurate mode is the default because quality comes first.
+The accurate mode is ahead overall here, while the fast one was slightly better on folded paper and photos. The gap is small: try both on
+your own scans. The accurate mode is the default because quality comes first.
 
-**What does not work yet:** black punch holes from scanners with a dark lid stay visible, and so does some dust on very grainy paper.
+**What does not work yet:** on photos with a strong shadow a grey strip can stay at the edge. Single specks of dust right next to the
+print stay as well, so that no punctuation is lost.
 
 | | Paperless-ngx alone (3.6, default settings) | With OCR Hot Folder in front |
 |---|---|---|
@@ -155,13 +157,16 @@ below, all that are marked with *:
 
 ### Unraid
 
-1. Load the template in the terminal of the server:
+1. Search for *ocr-hotfolder* in the *Apps* tab and choose *Install*. If it is not listed there yet, load the
+   [template](https://github.com/Tscherno/unraid-templates) in the terminal of the server:
 
    ```bash
-   wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/OCR-Hot-Folder/main/unraid/ocr-hotfolder.xml
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/unraid-templates/main/templates/ocr-hotfolder.xml
    ```
 
-2. In the Docker tab choose *Add Container*, then the template *ocr-hotfolder*. Enter a password, the folder with
+   Then choose *Add Container* in the Docker tab and the template *ocr-hotfolder*.
+
+2. Enter a password, the folder with
    your scans and, if you use Paperless-ngx, its `consume` folder (called `/consume` in the tasks), then *Apply*. The container runs as
    user 99 and group 100, so set `USERMAP_UID=99` and `USERMAP_GID=100` in Paperless. On a server with fewer than four processor cores first lower `--cpus=4` under *Extra Parameters*
    (advanced view).

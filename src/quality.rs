@@ -281,6 +281,7 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
             }
         }
     }
+    bridge_dark_spots(&mut bg, nx, ny);
     let noise = ocr::noise_level(img);
     let gain = if (90..213).contains(&black) { (208. / (255 - black) as f32).clamp(1., 2.8) } else { 1. };
     let axis = |x: usize, end: usize| {
@@ -321,6 +322,105 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
         }
     }
     (black as u8, (gain * 10.).round() as u8)
+}
+
+/// Tiles without any paper, no more than three each way: a punch hole on a dark lid, a blot.
+/// Around them the paper is as bright as next to them.
+fn bridge_dark_spots(bg: &mut [f32], nx: usize, ny: usize) {
+    let mut seen = vec![false; bg.len()];
+    for start in 0..bg.len() {
+        if seen[start] || bg[start] >= 145. {
+            continue;
+        }
+        seen[start] = true;
+        let mut spot = vec![start];
+        let [mut x0, mut y0, mut x1, mut y1] = [start % nx, start / nx, start % nx, start / nx];
+        let mut k = 0;
+        while k < spot.len() {
+            let (x, y) = (spot[k] % nx, spot[k] / nx);
+            k += 1;
+            [x0, y0, x1, y1] = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
+            for (i, j) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if i < nx && j < ny && !seen[j * nx + i] && bg[j * nx + i] < 145. {
+                    seen[j * nx + i] = true;
+                    spot.push(j * nx + i);
+                }
+            }
+        }
+        if x1 - x0 > 2 || y1 - y0 > 2 {
+            continue;
+        }
+        let rim = (y0.saturating_sub(1)..=(y1 + 1).min(ny - 1)).flat_map(|y| (x0.saturating_sub(1)..=(x1 + 1).min(nx - 1)).map(move |x| y * nx + x));
+        let mut paper: Vec<f32> = rim.map(|i| bg[i]).filter(|v| *v >= 145.).collect();
+        paper.sort_by(f32::total_cmp);
+        if let Some(v) = paper.get(paper.len() / 2) {
+            spot.iter().for_each(|i| bg[*i] = *v);
+        }
+    }
+}
+
+/// Take out what is no writing: grain, scribbles and print showing through from the back come
+/// out as a few letters nobody is sure of. Measured on drawn pages: real words are above 90 %
+/// certain, invented ones below 80 %. Longer words, numbers and `known` words get the benefit of
+/// the doubt, they may be handwriting. A page that is mostly hard to read stays as it is.
+/// Returns the number of words left out; the certainty of the page still counts them.
+pub fn drop_noise(t: &mut PageText, known: impl Fn(&str) -> bool) -> usize {
+    // Words of one text box have its height; a line can have several boxes.
+    let same = |a: &ocr::Word, b: &ocr::Word| a.y0 == b.y0 && a.y1 == b.y1;
+    let mut heights: Vec<f32> = t.lines.iter().filter(|l| l.vertical == 0).flat_map(|l| &l.words).map(|w| w.y1 - w.y0).collect();
+    heights.sort_by(f32::total_cmp);
+    let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.);
+    let noise = |b: &[ocr::Word]| {
+        if b.iter().any(|w| w.foreign || known(w.text.trim_matches(|c: char| !c.is_alphanumeric()))) {
+            return false;
+        }
+        let sure = b.iter().map(|w| w.conf).sum::<f32>() / b.len() as f32;
+        let figures = b.iter().flat_map(|w| w.text.chars()).filter(|c| c.is_ascii_digit()).count();
+        let longest = b.iter().map(|w| w.text.chars().filter(|c| c.is_alphanumeric()).count()).max().unwrap_or(0);
+        let tiny = b[0].y1 - b[0].y0 < 0.4 * usual;
+        sure < match (figures, longest) {
+            (3.., _) => 0.,
+            (1.., _) => 0.5,
+            _ if tiny => 0.9,
+            (_, 5..) => 0.5,
+            (_, 4) => 0.6,
+            _ => 0.78,
+        }
+    };
+    let all: usize = t.lines.iter().map(|l| l.words.len()).sum();
+    let mut bad = Vec::new();
+    for l in t.lines.iter().filter(|l| l.vertical == 0) {
+        bad.extend(l.words.chunk_by(same).filter(|b| noise(b)).flatten().map(|w| w.conf));
+    }
+    if bad.is_empty() || bad.len() * 2 > all {
+        return 0;
+    }
+    for l in t.lines.iter_mut().filter(|l| l.vertical == 0) {
+        l.words = l.words.chunk_by(same).filter(|b| !noise(b)).flatten().cloned().collect();
+    }
+    t.lines.retain(|l| !l.words.is_empty());
+    let n = bad.len();
+    t.left_out.extend(bad);
+    n
+}
+
+/// Old-style figures: their zero looks like the letter o ("2o26", "85,0o"). A last o after a
+/// whole number may be a degree sign ("20o") and stays.
+pub fn round_zeros(t: &mut PageText) {
+    for w in t.lines.iter_mut().flat_map(|l| &mut l.words) {
+        let c: Vec<char> = w.text.chars().collect();
+        let figures = c.iter().filter(|c| c.is_ascii_digit()).count();
+        if figures < 2 || !c.contains(&'o') || !c.iter().all(|c| c.is_ascii_digit() || "o.,:-/€%()".contains(*c)) {
+            continue;
+        }
+        let round = |c: &&char| **c == 'o';
+        let zero = |i: usize| {
+            let next = c[i..].iter().find(|c| !round(c));
+            let before = c[..i].iter().rev().find(|c| !round(c) && !c.is_ascii_digit());
+            next.is_some_and(char::is_ascii_digit) || matches!(before, Some('.' | ','))
+        };
+        w.text = c.iter().enumerate().map(|(i, v)| if *v == 'o' && zero(i) { '0' } else { *v }).collect();
+    }
 }
 
 /// Select the text angle using local contrast edges, independent of paper
@@ -1669,6 +1769,64 @@ pub(crate) mod tests {
         level(&mut faded, 150.);
         assert!(faded.get_pixel(23, 43)[0] < 120);
         assert!(photo(&RgbImage::from_pixel(50, 50, Rgb([196, 78, 10]))));
+    }
+
+    /// A punch hole on a dark lid used to get a grey square around it.
+    #[test]
+    fn level_leaves_no_square_around_a_dark_spot() {
+        let inside = |x: u32, y: u32| (x as f32 - 141.).hypot(y as f32 - 260.) <= 36.;
+        for shift in [0, 13, 29] {
+            let mut img = RgbImage::from_fn(700, 700, |x, y| Rgb([if inside(x + shift, y + shift) { 58 } else { 210 }; 3]));
+            level(&mut img, 300.);
+            for (x, y, p) in img.enumerate_pixels() {
+                let want = if inside(x + shift, y + shift) { 0..=90 } else { 250..=255 };
+                assert!(want.contains(&p[0]), "{x} {y}: {}", p[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn invented_letters_are_left_out() {
+        let line = |y: f32, h: f32, words: &[(&str, f32)]| Line {
+            words: words.iter().map(|(t, c)| Word { text: t.to_string(), conf: *c, y0: y, y1: y + h, ..Default::default() }).collect(),
+            y0: y,
+            y1: y + h,
+            ..Default::default()
+        };
+        let mut page = PageText::default();
+        page.lines.push(line(100., 45., &[("Die", 0.99), ("Miete", 0.97), ("beträgt", 0.55), ("85", 0.99)]));
+        // A second box on the same line: print from the back.
+        page.lines[0].words.extend(line(98., 60., &[("aos", 0.43), ("eo", 0.33)]).words);
+        page.lines.push(line(200., 45., &[("7", 0.65)]));
+        page.lines.push(line(300., 45., &[("Unterschrift", 0.7)]));
+        page.lines.push(line(400., 40., &[("SEE", 0.7)]));
+        page.lines.push(line(500., 10., &[("P", 0.85)]));
+        // Handwriting in a form, a word from the correction list, foreign letters, sideways print.
+        page.lines.push(line(600., 60., &[("14.03.2024", 0.4)]));
+        page.lines.push(line(700., 60., &[("Mueller", 0.55)]));
+        page.lines.push(line(800., 60., &[("Kato", 0.3)]));
+        page.lines.push(line(900., 45., &[("um", 0.5)]));
+        page.lines[8].words[0].foreign = true;
+        page.lines.push(Line { vertical: 1, ..line(950., 10., &[("I", 0.8)]) });
+        let before = page.mean_confidence();
+        assert_eq!(drop_noise(&mut page, |w| w == "Kato"), 4);
+        let left: Vec<String> = page.lines.iter().map(|l| l.text()).collect();
+        assert_eq!(left, ["Die Miete beträgt 85", "7", "Unterschrift", "14.03.2024", "Mueller", "Kato", "um", "I"]);
+        assert!((page.mean_confidence() - before).abs() < 1e-4, "a badly read page is still held back");
+        // Handwriting only: better a poor text than none.
+        let mut hand = PageText { lines: vec![line(0., 60., &[("Libe", 0.5), ("Oma", 0.4)])], ..Default::default() };
+        assert_eq!(drop_noise(&mut hand, |_| false), 0);
+        assert_eq!(hand.lines.len(), 1);
+    }
+
+    #[test]
+    fn old_style_zeros_are_figures() {
+        for (read, want) in [("2o26", "2026"), ("85,0o", "85,00"), ("o0667", "00667"), ("1oo,5", "1oo,5"), ("20o", "20o"), ("1o", "1o"), ("so", "so"), ("A4o1", "A4o1"), ("2026", "2026")] {
+            let word = Word { text: read.into(), ..Default::default() };
+            let mut t = PageText { lines: vec![Line { words: vec![word], ..Default::default() }], ..Default::default() };
+            round_zeros(&mut t);
+            assert_eq!(t.lines[0].words[0].text, want);
+        }
     }
 
     #[test]

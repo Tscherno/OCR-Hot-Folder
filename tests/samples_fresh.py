@@ -1,8 +1,8 @@
-"""Draws 30 more invented pages for comparing programs: python tests/samples_fresh.py OUTPUT_FOLDER
+"""Draws 30 more invented pages for comparing programs: python tests/samples_fresh.py OUTPUT_FOLDER [SEED]
 
-Five documents, each in six conditions from a clean scan to a phone photo. The service was not
-adjusted to these pages, unlike to those of samples.py. The format is the same: next to every page
-lies a .txt file with its words. All names, addresses and numbers are made up."""
+Five documents, each in six conditions from a clean scan to a phone photo. The cleaning was
+improved with the pages of seed 2026. For a fair comparison take another one, as the default does.
+The format is that of samples.py: next to every page lies a .txt file with its words. All names, addresses and numbers are made up."""
 import math
 import random
 import sys
@@ -13,7 +13,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 A4 = (2480, 3508)
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
-dice = random.Random(2026)
+dice = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 2027)
 
 DOCUMENTS = {
     "insurance": (("calibri.ttf", "Carlito-Regular.ttf", "LiberationSans-Regular.ttf"), 11.5, """Nordlicht Versicherung AG

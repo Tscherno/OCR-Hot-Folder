@@ -24,6 +24,8 @@ pub struct Word {
     pub bold: bool,
     /// Numeric readings disagree across crops or confidence is low.
     pub check_number: bool,
+    /// Has clearly printed letters that the languages of the task do not have.
+    pub foreign: bool,
     /// Other readings of this region, kept until the page language is known.
     pub evidence: Vec<crate::quality::Reading>,
 }
@@ -79,6 +81,8 @@ pub struct PageText {
     pub height: u32,
     pub lines: Vec<Line>,
     pub tables: Vec<Table>,
+    /// Certainty of the words left out as unreadable, see `quality::drop_noise`.
+    pub left_out: Vec<f32>,
 }
 
 impl PageText {
@@ -105,7 +109,7 @@ impl PageText {
     }
 
     pub fn mean_confidence(&self) -> f32 {
-        let ws: Vec<f32> = self.lines.iter().flat_map(|l| l.words.iter().map(|w| w.conf)).collect();
+        let ws: Vec<f32> = self.lines.iter().flat_map(|l| l.words.iter().map(|w| w.conf)).chain(self.left_out.iter().copied()).collect();
         if ws.is_empty() { 0.0 } else { ws.iter().sum::<f32>() / ws.len() as f32 }
     }
 }
@@ -588,14 +592,20 @@ impl Models {
             }
             true
         };
+        // Probabilities may be logits in some exports: squash into 0..1.
+        let norm = |v: f32| if (0.0..=1.0).contains(&v) { v } else { 1.0 / (1.0 + (-v).exp()) };
         // Greedy CTC decoding; excluded letters leave the place to the next best one.
-        let mut chars: Vec<(String, f32, f32)> = Vec::new(); // (text, x position in line px, prob)
+        let mut chars: Vec<(String, f32, f32, bool)> = Vec::new(); // (text, x position in line px, prob, foreign)
         let mut last = 0usize;
         for t in 0..t_len {
             let row = &out[t * classes..(t + 1) * classes];
             let mut best = 0usize;
             let mut bp = f32::MIN;
+            let mut top = (0, f32::MIN);
             for (k, &v) in row.iter().enumerate() {
+                if v > top.1 {
+                    top = (k, v);
+                }
                 if v > bp && (k == 0 || class_char(k).map(|s| usable(&s)).unwrap_or(false)) {
                     bp = v;
                     best = k;
@@ -604,18 +614,17 @@ impl Models {
             if best != 0 && best != last {
                 if let Some(s) = class_char(best) {
                     let x = (t as f32 + 0.5) / t_len as f32 * nw as f32;
-                    chars.push((s, x, bp));
+                    // The clearly read letter itself is not in the languages of the task.
+                    chars.push((s, x, bp, top.0 != best && top.0 != 0 && norm(top.1) >= 0.8));
                 }
             }
             last = best;
         }
-        // Probabilities may be logits in some exports: squash into 0..1.
-        let norm = |v: f32| if (0.0..=1.0).contains(&v) { v } else { 1.0 / (1.0 + (-v).exp()) };
         let sx = cw as f32 / nw as f32;
         let char_w = if chars.len() > 1 { (chars.last().unwrap().1 - chars[0].1) / (chars.len() - 1) as f32 } else { nw as f32 / 4.0 } * sx;
         let mut words = Vec::new();
-        let mut cur: Vec<&(String, f32, f32)> = Vec::new();
-        let flush = |cur: &mut Vec<&(String, f32, f32)>, words: &mut Vec<Word>| {
+        let mut cur: Vec<&(String, f32, f32, bool)> = Vec::new();
+        let flush = |cur: &mut Vec<&(String, f32, f32, bool)>, words: &mut Vec<Word>| {
             if cur.is_empty() {
                 return;
             }
@@ -632,6 +641,7 @@ impl Models {
                 conf,
                 bold: false,
                 check_number: false,
+                foreign: cur.iter().any(|c| c.3),
                 evidence: Vec::new(),
             });
             cur.clear();
@@ -741,7 +751,7 @@ impl Models {
             }
         }
         lines.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap());
-        Ok(PageText { width: img.width(), height: img.height(), lines, tables: vec![] })
+        Ok(PageText { width: img.width(), height: img.height(), lines, tables: vec![], left_out: vec![] })
     }
 
     /// Correct the local tilt of a single low-confidence line, e.g. one of

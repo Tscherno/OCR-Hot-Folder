@@ -26,7 +26,7 @@ Server: keine Cloud, kein Konto, keine Grafikkarte.
 2. **Eingang.** Der Dienst bemerkt die neue Datei und rührt sie erst an, wenn sie vollständig ist. Ein Scan, der noch
    übertragen wird, wird nie halb gelesen.
 3. **Verarbeitung.** Hier steckt die Zeit. Die Seite wird aufrecht gedreht und gerade gerichtet. Graues Papier wird weiß, Falzlinien,
-   Streifen, Staub und Schatten der Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Dann wird jede Zeile aus mehreren leicht
+   Streifen, Staub und die Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Dann wird jede Zeile aus mehreren leicht
    unterschiedlichen Ausschnitten gelesen, die Ergebnisse stimmen ab, und Wortlisten prüfen die Wörter.
 4. **Ausgabe.** Das fertige PDF sieht aus wie die Seite, nur sauberer, und trägt den Text unsichtbar dahinter. Es
    erscheint in einem Stück in dem Ordner, den Paperless überwacht (`consume`).
@@ -65,37 +65,39 @@ Dann eine Aufgabe anlegen:
 ## Vergleich mit Paperless allein
 
 Paperless-ngx ist ein großartiges Archiv und bringt eine eigene Texterkennung mit: OCRmyPDF mit Tesseract. Saubere
-Ausdrucke liest sie fast genauso gut und schneller. Der zusätzliche Schritt lohnt sich aus zwei Gründen: Fotos und Faxe werden viel
+Ausdrucke liest sie fast genauso gut und schneller. Der zusätzliche Schritt lohnt sich aus zwei Gründen: Fotos und Faxe werden deutlich
 zuverlässiger gelesen, und die meisten Seiten sehen im Archiv deutlich ordentlicher aus.
 
 ![Ein fotografierter Vertrag und ein Brief mit durchscheinender Rückseite: im Original, im Archiv von Paperless und nach OCR Hot Folder](docs/before-after.jpg)
 
 *Links: der Scan. Mitte: die Archivfassung von Paperless-ngx. Rechts: das Ergebnis von OCR Hot Folder mit eingeschaltetem
-„Fotografierte Seiten glätten“. Die Seiten sind unten abgeschnitten. Am Rand des Fotos ist ein Streifen Schatten geblieben, auf dem Brief
+„Fotografierte Seiten glätten“. Die Seiten sind unten abgeschnitten. Oben auf dem Foto ist ein grauer Streifen Schatten geblieben, auf dem Brief
 einige Pünktchen der Rückseite. Alle Seiten sind erfunden.*
 
 **Richtig gelesene Wörter** auf 30 erfundenen Seiten in Deutsch und Englisch, fünf je Art:
 
 | Seite | Paperless-ngx allein | Mit OCR Hot Folder | im schnellen Modus |
 |---|---|---|---|
-| Sauberer Ausdruck | 98,9 % | 99,6 % | 99,4 % |
-| Schief, 200 dpi | 99,4 % | 99,3 % | 99,4 % |
-| Gefaltet, gelocht, staubig, auf grauem Papier | 96,9 % | 97,4 % | 98,5 % |
-| Rückseite scheint durch | 99,6 % | 99,4 % | 98,9 % |
-| Fax | 89,7 % | 98,3 % | 98,0 % |
-| Handyfoto | 56,7 % | 99,8 % | 99,8 % |
-| **Alle** | **90,2 %** | **99,0 %** | **99,0 %** |
+| Sauberer Ausdruck | 99,1 % | 100,0 % | 99,8 % |
+| Schief, 200 dpi | 99,1 % | 99,6 % | 99,3 % |
+| Gefaltet, gelocht, staubig, auf grauem Papier | 98,2 % | 98,1 % | 98,5 % |
+| Rückseite scheint durch | 98,9 % | 100,0 % | 97,2 % |
+| Fax | 91,0 % | 98,9 % | 98,7 % |
+| Handyfoto | 91,3 % | 99,8 % | 100,0 % |
+| **Alle** | **96,3 %** | **99,4 %** | **98,9 %** |
 
-Das ist ein kleiner eigener Test mit gezeichneten Seiten, also ein Anhaltspunkt: Probiere es am besten mit eigenen Scans. Gezählt sind nur
-fehlende und falsch gelesene Wörter, überzählige nicht: Auf vier der fünf Fotos und auf drei der fünf Seiten mit durchscheinender Rückseite
-hat das genaue Lesen einige sinnlose Buchstaben hinzugefügt, der schnelle Modus weniger. Beide liefen auf demselben
+Das ist ein kleiner eigener Test mit gezeichneten Seiten, also ein Anhaltspunkt: Probiere es am besten mit eigenen Scans. Verbessert
+wurde das Programm an einem ähnlichen Satz derselben Dokumente, nicht an diesen Seiten. Fünf Seiten je Art sind wenig, vor allem Fotos schwanken stark: Auf einem früheren Satz las
+Paperless dort nur 57 % der Wörter richtig, OCR Hot Folder fast alle. Gezählt sind fehlende und falsch gelesene Wörter. Überzählige kommen
+dazu: 20 beim genauen Lesen, meist auf Fotos und Seiten mit durchscheinender Rückseite, 3 im schnellen Modus, 2 bei Paperless. Beide liefen auf demselben
 Server mit vier Kernen: die Erkennung von Paperless-ngx 3.6 (OCRmyPDF) mit Standardeinstellungen für Deutsch und Englisch, OCR Hot Folder mit eingeschaltetem
 *Fotografierte Seiten glätten*, das ab Werk aus ist. Die Skripte liegen in [tests](tests), die Befehle dazu im [englischen README](README.md#development).
 
-Auf diesen gezeichneten Seiten liegt der schnelle Modus gleichauf mit dem genauen, bei gefaltetem Papier sogar vorn. Dreißig Seiten sind zu
-wenig für eine Entscheidung: Probiere beide mit eigenen Scans. Voreingestellt ist das genaue Lesen, weil Qualität vorgeht.
+Das genaue Lesen liegt hier insgesamt vorn, auf gefaltetem Papier und Fotos war der schnelle Modus knapp besser. Der Abstand ist klein:
+Probiere beide mit eigenen Scans. Voreingestellt ist das genaue Lesen, weil Qualität vorgeht.
 
-**Was noch nicht klappt:** Schwarze Lochungen aus Scannern mit dunklem Deckel bleiben sichtbar, ebenso etwas Staub auf sehr körnigem Papier.
+**Was noch nicht klappt:** Auf Fotos mit starkem Schatten kann am Rand ein grauer Streifen bleiben. Einzelne Staubkörner dicht neben der
+Schrift bleiben ebenfalls stehen, damit keine Satzzeichen verloren gehen.
 
 | | Paperless-ngx allein (3.6, Standardeinstellungen) | Mit OCR Hot Folder davor |
 |---|---|---|
@@ -155,13 +157,16 @@ heißen sie dann `/scans/...`. In die Datei `.env` gehören diese Einträge und 
 
 ### Unraid
 
-1. Im Terminal des Servers die Vorlage laden:
+1. Im Tab *Apps* nach *ocr-hotfolder* suchen und *Installieren* wählen. Steht es dort noch nicht, die
+   [Vorlage](https://github.com/Tscherno/unraid-templates) im Terminal des Servers laden:
 
    ```bash
-   wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/OCR-Hot-Folder/main/unraid/ocr-hotfolder.xml
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-ocr-hotfolder.xml https://raw.githubusercontent.com/Tscherno/unraid-templates/main/templates/ocr-hotfolder.xml
    ```
 
-2. Im Docker-Tab *Container hinzufügen* und die Vorlage *ocr-hotfolder* wählen. Passwort, Ordner mit den Scans und,
+   Danach im Docker-Tab *Container hinzufügen* und die Vorlage *ocr-hotfolder* wählen.
+
+2. Passwort, Ordner mit den Scans und,
    falls du Paperless-ngx nutzt, dessen `consume`-Ordner eintragen (in den Aufgaben heißt er `/consume`), dann *Anwenden*. Der Container läuft als
    Benutzer 99 und Gruppe 100, in Paperless also `USERMAP_UID=99` und `USERMAP_GID=100` setzen. Auf einem Server mit weniger als vier Prozessorkernen vorher unter *Extra Parameters* (erweiterte Ansicht)
    `--cpus=4` verringern.

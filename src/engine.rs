@@ -1068,6 +1068,16 @@ impl<'a> Reader<'a> {
         if accurate {
             quality::flag_amount_columns(&mut t);
         }
+        quality::round_zeros(&mut t);
+        let left_out = quality::drop_noise(&mut t, |w| {
+            let long = w.chars().count() >= 4 && dictionary.as_ref().is_some_and(|d| d.contains(w));
+            long || (!w.is_empty() && self.p.corrections.lines().any(|r| r.split_once('=').is_some_and(|(_, v)| v.trim_start_matches('>').trim() == w)))
+        });
+        self.res.words += left_out;
+        self.res.uncertain_words += left_out;
+        if left_out > 0 {
+            notes.push(tr!("{left_out} unreadable marks left out of the text", "{left_out} unlesbare Zeichen nicht in den Text übernommen"));
+        }
         if self.p.barcodes {
             let codes = layout::find_barcodes(&pg.img);
             notes.extend(codes.iter().filter(|c| c.printable).map(|c| format!("{}: {}", c.format, c.text)));

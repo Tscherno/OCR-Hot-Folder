@@ -593,7 +593,7 @@ pub fn apply_barcodes(p: &mut PageText, codes: &[Barcode]) {
             !l.words.is_empty()
         });
         if b.printable {
-            let word = Word { text: b.text.clone(), x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, conf: 1.0, bold: false, check_number: false, evidence: Vec::new() };
+            let word = Word { text: b.text.clone(), x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, conf: 1.0, bold: false, check_number: false, foreign: false, evidence: Vec::new() };
             p.lines.push(Line { words: vec![word], x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, role: LineRole::Barcode, vertical: 0 });
         }
     }
