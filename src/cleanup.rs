@@ -37,6 +37,38 @@ fn rule(dark: &[bool], margin: usize) -> Option<std::ops::Range<usize>> {
     (ends && solid(&dark[first..last]) && clean(&dark[..first]) && clean(&dark[last..])).then_some(first..last)
 }
 
+/// If the lines `at` run like a printed rule: how much its tone varies, how much darker than the paper
+/// it is (of 255), and whether it goes on nearly to the edge. `r`: how far beside it the paper is,
+/// `paper`: which side counts, `margin`: how far inside the page it ends.
+fn printed_rule(l: &[u8], idx: impl Fn(usize, usize) -> usize, (n, len): (usize, usize), at: std::ops::RangeInclusive<usize>, (r, paper): (usize, fn(i32, i32) -> i32), diff: i32, margin: usize) -> Option<(i32, i32, bool)> {
+    let (a, b) = (*at.start(), *at.end());
+    // Any tone, and a little slant.
+    let dark = |j: usize| {
+        (a.saturating_sub(2).max(r)..=(b + 2).min(n - r - 1)).any(|i| {
+            let v = l[idx(i, j)] as i32;
+            v + diff < paper(l[idx(i - r, j)] as i32, l[idx(i + r, j)] as i32)
+        })
+    };
+    let run = rule(&(0..len).map(dark).collect::<Vec<_>>(), margin)?;
+    // The fold of a small sheet ends inside the picture too, but its tone varies. A pale line
+    // that goes on nearly to the edge is one: rules are at least 45 levels darker there.
+    let near = run.start.min(len - run.end) <= len / 30;
+    let run: Vec<usize> = run.collect();
+    let tones: Vec<u8> = run
+        .chunks_exact((len / 25).max(8).min(run.len()))
+        .map(|part| {
+            let mut v: Vec<u8> = part.iter().map(|&j| (a.saturating_sub(2)..=(b + 2).min(n - 1)).map(|i| l[idx(i, j)]).min().unwrap()).collect();
+            let middle = v.len() / 2;
+            *v.select_nth_unstable(middle).1
+        })
+        .collect();
+    // On coloured or grey paper every step is smaller.
+    let below = |j: usize| (paper(l[idx(a - r, j)] as i32, l[idx((b + r).min(n - 1), j)] as i32), at.clone().map(|i| l[idx(i, j)]).min().unwrap() as i32);
+    let mut depth: Vec<i32> = run.iter().step_by(8).map(|&j| below(j)).map(|(paper, ink)| (paper - ink) * 255 / paper.max(1)).collect();
+    depth.sort_unstable();
+    Some(((tones.iter().max().unwrap() - tones.iter().min().unwrap()) as i32, depth[depth.len() / 2], near))
+}
+
 /// Find and paint over thin lines that run through most of the page. Returns how many.
 fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -78,35 +110,10 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
         if b - a + 1 > p.max_width {
             continue;
         }
-        // Any tone, and a little slant.
-        let dark = |j: usize| {
-            (a.saturating_sub(2).max(r)..=(b + 2).min(n - r - 1)).any(|i| {
-                let v = l[idx(i, j)] as i32;
-                v + p.diff < (l[idx(i - r, j)] as i32).min(l[idx(i + r, j)] as i32)
-            })
-        };
         // Rules from left to right can go on nearly to the edge, streaks run from top to bottom.
-        if let Some(run) = rule(&(0..len).map(dark).collect::<Vec<_>>(), len / if p.vertical { 30 } else { 100 }) {
-            // The fold of a small sheet ends inside the picture too, but its tone varies. A pale line
-            // that goes on nearly to the edge is one: rules are at least 45 levels darker there.
-            let near = run.start.min(len - run.end) <= len / 30;
-            let run: Vec<usize> = run.collect();
-            let tones: Vec<u8> = run
-                .chunks_exact((len / 25).max(8).min(run.len()))
-                .map(|part| {
-                    let mut v: Vec<u8> = part.iter().map(|&j| (a.saturating_sub(2)..=(b + 2).min(n - 1)).map(|i| l[idx(i, j)]).min().unwrap()).collect();
-                    let middle = v.len() / 2;
-                    *v.select_nth_unstable(middle).1
-                })
-                .collect();
+        if let Some((spread, deep, near)) = printed_rule(&l, idx, (n, len), a..=b, (r, i32::min), p.diff, len / if p.vertical { 30 } else { 100 }) {
             // A crease is never as dark as the thin lines of a chart, whose tone varies more.
-            // On coloured or grey paper every step is smaller.
-            let below = |j: usize| (l[idx(a - r, j)].min(l[idx((b + r).min(n - 1), j)]) as i32, (a..=b).map(|i| l[idx(i, j)]).min().unwrap() as i32);
-            let mut depth: Vec<i32> = run.iter().step_by(8).map(|&j| below(j)).map(|(paper, ink)| (paper - ink) * 255 / paper.max(1)).collect();
-            depth.sort_unstable();
-            let deep = depth[depth.len() / 2];
-            let even = (tones.iter().max().unwrap() - tones.iter().min().unwrap()) as i32 <= (deep * 3 / 5).max(45);
-            if (even || !p.gray_only) && !(near && deep < 40) {
+            if (spread <= (deep * 3 / 5).max(45) || !p.gray_only) && !(near && deep < 40) {
                 continue;
             }
         }
@@ -378,6 +385,20 @@ fn repair_tracks(img: &mut RgbImage, vertical: bool, sensitivity: u8, keep_drawn
             let (first, last) = (hits[0], hits[hits.len() - 1]);
             let dirt = vertical || first.start == last.start && (first.row + len - 1 - last.row) < len / 55;
             if keep_drawn && !dirt && median(&mut hits.iter().map(|p| (p.start..p.start + p.width).map(|x| lum[at(x, p.row)] as usize).min().unwrap()).collect::<Vec<_>>()) < 120 {
+                continue;
+            }
+            // Dirt draws to the very edge of the paper. A rule ends before it on both sides, see
+            // `printed_rule`. A white border or the dark ground beside the sheet is no paper.
+            let place = |y: usize| (offset + slope * y as f64).round().clamp(4., (n - 13) as f64) as usize;
+            let beside = |y: usize| lum[at(place(y) - 4, y)].min(lum[at(place(y) + width + 3, y)]) as usize;
+            let paper = median(&mut hits.iter().map(|p| beside(p.row)).collect::<Vec<_>>());
+            let free = |rows: std::ops::Range<usize>| {
+                let line = |y: &usize| (place(*y) - 1..=place(*y) + width).any(|x| (lum[at(x, *y)] as i32 + diff) < beside(*y) as i32);
+                let level = rows.clone().map(beside).sum::<usize>() / rows.len();
+                level.abs_diff(paper) <= 4 && rows.clone().filter(line).count() * 5 <= rows.len()
+            };
+            let edge = len / 100;
+            if keep_drawn && !vertical && trans.iter().any(|t| *t <= 215) && free(0..edge) && free(len - edge..len) {
                 continue;
             }
             // Restrict correction to observed stretches. Bridge small holes in
@@ -691,7 +712,18 @@ pub fn flatten_lines(img: &mut RgbImage, columns: bool) {
             let white = |j: &usize| a >= 2 && b + 2 < n && l[idx(a - 2, *j)].min(l[idx(b + 2, *j)]) >= 253;
             b - a < 8 && drawn((0..len).filter(white).map(|j| l[idx(darkest, j)]).collect(), len, columns)
         };
-        let sharp = depth > 0.0 && !(a == 0 && b + 1 >= n) && (crisp || (sharp_in && sharp_out && plateau && b - a + 1 > 2 * t) || line());
+        // A rule nearly as wide as the page, with soft edges since the page was turned straight. The
+        // folds on scans are at most 35 levels darker, a deeper one would vary a lot, but so do thin
+        // rules. The shadow of a sheet edge fades to one side. Beside a double rule the paper is on
+        // the other side.
+        let printed = || {
+            let inner = |k: &usize| levels[*k] <= half;
+            let (first, last) = ((a..=b).find(inner).unwrap_or(a), (a..=b).rfind(inner).unwrap_or(b));
+            b - a < 16 && a >= 9 && b + 9 < n && (first - a).abs_diff(b - last) <= 1
+                && printed_rule(&l, idx, (n, len), a..=b, (9, i32::max), 12, len / 100)
+                    .is_some_and(|(spread, deep, near)| deep >= 40 && spread * 3 <= deep || deep >= if near { 90 } else { 60 } && spread * 5 <= deep * 3)
+        };
+        let sharp = depth > 0.0 && !(a == 0 && b + 1 >= n) && (crisp || (sharp_in && sharp_out && plateau && b - a + 1 > 2 * t) || line() || printed());
         if sharp {
             for k in keep.iter_mut().take(b + 1).skip(a) {
                 *k = true;
@@ -1900,6 +1932,133 @@ mod output_clean_tests {
         lines.iter().for_each(|y| (250..1886).for_each(|x| (0..3).for_each(|d| img.put_pixel(x, y + d, Rgb([85 + (x / 28) as u8 + grain(x) * 2; 3])))));
         remove_fold_marks(&mut img);
         assert!(lines.iter().all(|y| (250..1886).all(|x| img.get_pixel(x, *y)[0] < 200)));
+    }
+
+    /// A straightened page has soft lines, and scanned paper is not quite white.
+    #[test]
+    fn rules_nearly_as_wide_as_the_page_stay() {
+        let rules = |paper: u8, ink: u8, from: u32| {
+            let mut img = RgbImage::from_pixel(1240, 1754, Rgb([paper; 3]));
+            for i in 0..6 {
+                let y = 300 + i * 60;
+                for x in from..1240 - from + 8 {
+                    for (row, share) in [(0, 0.45), (1, 1.), (2, 0.5)] {
+                        img.put_pixel(x, y + row, Rgb([(paper as f32 - (paper - ink) as f32 * share) as u8; 3]));
+                    }
+                }
+                for x in (90..200).filter(|x| x % 9 < 3) {
+                    (20..38).for_each(|k| img.put_pixel(x, y + k, Rgb([30; 3])));
+                }
+            }
+            img
+        };
+        for (paper, ink) in [(246, 150), (240, 110), (225, 140), (246, 190)] {
+            for from in [24, 32, 48] {
+                let source = rules(paper, ink, from);
+                let mut img = source.clone();
+                remove_fold_marks(&mut img);
+                for i in 0..6 {
+                    let got = img.get_pixel(700, 301 + i * 60)[0];
+                    assert!(got as i32 <= ink as i32 + 25, "line {i} of tone {ink} on {paper} from {from}: {got}");
+                }
+            }
+        }
+        // As pale as a fold is a fold.
+        let mut img = rules(246, 222, 32);
+        remove_fold_marks(&mut img);
+        assert!(img.get_pixel(700, 301)[0] >= 240, "{}", img.get_pixel(700, 301)[0]);
+    }
+
+    /// Lines across the page: `rows` are the shares of ink from the first row on, `turned` draws columns.
+    fn across(paper: u8, ink: u8, ends: (u32, u32), at: &[u32], rows: &[f32], turned: bool) -> RgbImage {
+        let (w, h) = if turned { (3508, 2480) } else { (2480, 3508) };
+        let mut img = RgbImage::from_pixel(w, h, Rgb([paper; 3]));
+        for (from, x) in at.iter().flat_map(|y| (ends.0..w - ends.1).map(move |x| (*y, x))) {
+            for (y, share) in (from..).zip(rows) {
+                img.put_pixel(x, y, Rgb([(paper as f32 - (paper - ink) as f32 * share) as u8; 3]));
+            }
+        }
+        if turned { image::imageops::rotate90(&img) } else { img }
+    }
+
+    #[test]
+    fn double_thick_and_upright_rules_stay() {
+        let dark = |img: &RgbImage, y: u32, turned: bool| if turned { img.get_pixel(img.width() - 1 - y, 1700)[0] } else { img.get_pixel(1200, y)[0] };
+        let (thin, thick) = ([0.45, 1., 0.5], [0.3, 0.8, 1., 1., 1., 1., 1., 1., 1., 1., 1., 0.8, 0.3]);
+        for turned in [false, true] {
+            let check = |at: &[u32], rows: &[f32]| {
+                let before = across(247, 150, (94, 94), at, rows, turned);
+                let mut img = before.clone();
+                remove_fold_marks(&mut img);
+                fold_residue_rounds(&before, &mut img, 300., 5);
+                crate::residue::clean(&mut img, 300., crate::residue::Options { folds: true, holes: true, edges: true, specks: true });
+                for y in at {
+                    let got = dark(&img, y + rows.len() as u32 / 2, turned);
+                    assert!(got < 180, "{at:?}, {} rows, turned {turned}: {got}", rows.len());
+                }
+            };
+            for gap in 8..=12 {
+                check(&[1200, 1200 + gap], &thin);
+                check(&[1200, 1200 + gap], &[0.3, 1., 1., 1., 0.3]);
+            }
+            check(&[1200], &thick);
+        }
+    }
+
+    #[test]
+    fn edge_shadows_and_dark_creases_go() {
+        // The lower edge of a sheet: steep at the paper, then fading.
+        for rows in [&[0.94, 1., 0.88, 0.7, 0.53, 0.35, 0.21, 0.12][..], &[0.95, 1., 0.7, 0.35, 0.12]] {
+            let mut img = across(250, 165, (35, 35), &[2600], rows, false);
+            remove_fold_marks(&mut img);
+            assert!(img.get_pixel(1200, 2601)[0] > 235, "{} rows: {}", rows.len(), img.get_pixel(1200, 2601)[0]);
+        }
+        // The crease of a sheet a little smaller than the picture, twice as dark as any seen so far.
+        let mut img = across(250, 175, (35, 35), &[1200], &[0.18, 0.5, 1., 0.5, 0.18], false);
+        for x in 35..2445 {
+            let tone = 175. + 15. * (x as f32 / 160.).sin();
+            img.put_pixel(x, 1202, Rgb([tone as u8; 3]));
+        }
+        remove_fold_marks(&mut img);
+        assert!((100..2400).step_by(100).all(|x| img.get_pixel(x, 1202)[0] > 200));
+    }
+
+    /// The scanner may add a white border, or the dark ground beside the sheet is in the picture.
+    #[test]
+    fn dirt_ends_with_the_sheet() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 7) as u8;
+        for (border, rim) in [(255, 20), (20, 20), (255, 28), (20, 28)] {
+            for paper in [240, 249] {
+                let mut img = RgbImage::from_fn(1654, 2339, |x, y| Rgb([if (rim..1654 - rim).contains(&x) { paper - grain(x, y) / 2 } else { border }; 3]));
+                for x in rim..1654 - rim {
+                    (500..502).for_each(|y| img.put_pixel(x, y, Rgb([140 + grain(x, 1); 3])));
+                }
+                repair_scan_lines(&mut img, "both", 70);
+                let left = (100..1500).filter(|x| img.get_pixel(*x, 500)[0] < 170).count();
+                assert!(left < 50, "border {border}, {rim} wide, paper {paper}: {left}");
+            }
+        }
+    }
+
+    /// Dirt on the glass of the scanner draws to the very edge, a printed rule ends before it.
+    #[test]
+    fn only_lines_to_the_very_edge_are_dirt() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 7) as u8;
+        for (from, slant) in [(24, 100_000), (30, 100_000), (24, 400), (0, 100_000)] {
+            for (paper, ink) in [(250, 140), (236, 120)] {
+                let mut img = RgbImage::from_fn(1654, 2339, |x, y| Rgb([paper - grain(x, y) / 2; 3]));
+                for i in 0..6 {
+                    for x in from..1654 - from {
+                        (0..2).for_each(|row| img.put_pixel(x, 500 + i * 90 + x / slant + row, Rgb([ink + grain(x, i); 3])));
+                    }
+                }
+                repair_scan_lines(&mut img, "both", 70);
+                for i in 0..6 {
+                    let left = (100..1500).filter(|x| img.get_pixel(*x, 500 + i * 90 + x / slant)[0] < 170).count();
+                    assert!(if from > 0 { left > 1300 } else { left < 50 }, "line {i} from {from}, slant {slant}, {ink} on {paper}: {left}");
+                }
+            }
+        }
     }
 
     /// The grey rules of a table are darker than any fold and of one tone.
