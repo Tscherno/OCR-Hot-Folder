@@ -531,7 +531,8 @@ fn straighten(pg: &mut Page, p: &Processing, models: &ocr::Models) -> Option<(f3
             pg.img = crop_page_edges(std::mem::take(&mut pg.img));
         }
         if scan {
-            quality::level(&mut pg.img, pg.dpi);
+            let even_out = if cut_out { quality::level_photo } else { quality::level };
+            even_out(&mut pg.img, pg.dpi);
             if p.dust {
                 cleanup::remove_specks(&mut pg.img, dust_size(pg.dpi), pg.dpi);
             }

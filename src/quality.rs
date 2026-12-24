@@ -262,6 +262,15 @@ pub fn photo(img: &RgbImage) -> bool {
 /// centres. Gray text on light paper benefits from a black-point adjustment.
 /// Preserve colour annotations and shaded fields, avoid hard thresholds at text edges.
 pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
+    even_out(img, dpi, false)
+}
+
+/// The same for a sheet cut out of a photo, where the paper can lie in a deep shadow.
+pub fn level_photo(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
+    even_out(img, dpi, true)
+}
+
+fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return (0, 10);
@@ -272,6 +281,8 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
     let gray = g.as_raw();
     let mut bg = vec![255f32; nx * ny];
     let mut flat = vec![false; nx * ny];
+    // Lighter than the ground of the tile: white print.
+    let mut top = vec![255f32; nx * ny];
     let mut global = [0usize; 256];
     for j in 0..ny {
         for i in 0..nx {
@@ -295,6 +306,11 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
                     break;
                 }
             }
+            let mut above = 0;
+            top[j * nx + i] = (0..256).rev().find(|&v| {
+                above += hist[v];
+                above * 100 >= n * 3
+            }).unwrap_or(255) as f32;
         }
     }
     let mut n = 0;
@@ -336,7 +352,13 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
         }
     }
     keep_grainy_fields(&bg, &mut field, nx, ny);
-    bridge_dark_spots(&mut bg, nx, ny);
+    let mut shadow = if cut_out { deep_shadow(&bg, &top, nx, ny) } else { vec![false; bg.len()] };
+    if shadow.contains(&true) && coloured_light(img, gray, &bg, &shadow, tile, nx) {
+        shadow.fill(false);
+    }
+    // The tone changes so slowly that a part of it can pass for an even field.
+    field.iter_mut().zip(&shadow).for_each(|(f, s)| *f &= !s);
+    bridge_dark_spots(&mut bg, &mut shadow, nx, ny);
     let noise = ocr::noise_level(img);
     let gain = if (90..213).contains(&black) { (208. / (255 - black) as f32).clamp(1., 2.8) } else { 1. };
     let axis = |x: usize, end: usize| {
@@ -354,12 +376,14 @@ pub fn level(img: &mut RgbImage, dpi: f32) -> (u8, u8) {
             let across = |j: usize| bg[j * nx + l] * (1. - s) + bg[j * nx + r] * s;
             let white = across(a) * (1. - f) + across(b) * f;
             let spread = p.0.iter().max().unwrap() - p.0.iter().min().unwrap();
-            if white < 145. || spread > 24 {
+            let neighbors = [a * nx + l, a * nx + r, b * nx + l, b * nx + r];
+            let own = (y / tile) * nx + x / tile;
+            let shaded = || white >= DEEPEST && (shadow[own] || bg[own] >= 145.) && neighbors.iter().any(|&i| shadow[i]);
+            if spread > 24 || (white < 145. && !shaded()) {
                 continue;
             }
             let delta = white - gray[y * w + x] as f32;
             // Do not bleach solid gray regions (tables and photographs).
-            let neighbors = [a * nx + l, a * nx + r, b * nx + l, b * nx + r];
             let step = neighbors.iter().map(|&i| (bg[i] - white).abs()).fold(0., f32::max);
             if step > 35. {
                 continue;
@@ -428,12 +452,122 @@ fn keep_grainy_fields(bg: &[f32], field: &mut [bool], nx: usize, ny: usize) {
     }
 }
 
+/// The darkest paper in a shadow that is still made white.
+const DEEPEST: f32 = 80.;
+
+/// Paper in a deep shadow, too dark to pass for paper by its tone alone. It starts at the edge of
+/// the page, only gets brighter from there and fades into the bright paper. Pictures go up and
+/// down, fields and the lid of a scanner have a sudden rim, and only a banner has white print.
+fn deep_shadow(bg: &[f32], top: &[f32], nx: usize, ny: usize) -> Vec<bool> {
+    let dark = |i: usize| (DEEPEST..145.).contains(&bg[i]);
+    let around = |i: usize| {
+        let (x, y) = (i % nx, i / nx);
+        [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)].into_iter().filter(move |(u, v)| *u < nx && *v < ny).map(move |(u, v)| v * nx + u)
+    };
+    // The rim of a tinted field: a step much larger than the ones before and behind it.
+    let jump = |i: usize, j: usize| {
+        let d = bg[j] - bg[i];
+        let on = |from: usize, a: usize, b: usize| {
+            let (x, y) = ((from % nx + b % nx).checked_sub(a % nx)?, (from / nx + b / nx).checked_sub(a / nx)?);
+            (x < nx && y < ny).then_some(y * nx + x)
+        };
+        let before = on(i, j, i).map_or(0., |k| (bg[i] - bg[k]) * d.signum());
+        let after = on(j, i, j).map_or(0., |k| (bg[k] - bg[j]) * d.signum());
+        d.abs() >= 6. && d.abs() > 2. * before.max(after).max(0.) + 2.
+    };
+    let slow = |i: usize, j: usize| (bg[j] - bg[i]).abs() <= 12. && !jump(i, j);
+    let mut tones: Vec<f32> = bg.iter().copied().filter(|v| *v >= 145.).collect();
+    tones.sort_by(f32::total_cmp);
+    let paper = tones.get(tones.len() * 3 / 4).copied().unwrap_or(255.);
+    let mut seen = vec![false; bg.len()];
+    let mut shadow = vec![false; bg.len()];
+    for start in 0..bg.len() {
+        if seen[start] || !dark(start) {
+            continue;
+        }
+        seen[start] = true;
+        let mut part = vec![start];
+        let (mut k, mut rim, mut fading, mut jumps, mut inner, mut even) = (0, 0, 0, 0, 0, 0);
+        while k < part.len() {
+            let i = part[k];
+            k += 1;
+            for j in around(i) {
+                if dark(j) {
+                    inner += 1;
+                    even += slow(i, j) as usize;
+                    if slow(i, j) && !seen[j] {
+                        seen[j] = true;
+                        part.push(j);
+                    }
+                } else if bg[j] >= DEEPEST {
+                    rim += 1;
+                    fading += (bg[j] - bg[i] <= 18.) as usize;
+                    jumps += jump(i, j) as usize;
+                }
+            }
+        }
+        let white_print = part.iter().filter(|&&i| top[i] > bg[i] + 40.).count();
+        if rim == 0 || fading * 10 < rim * 7 || even * 10 < inner * 9 || white_print >= 3 || jumps >= 4 {
+            continue;
+        }
+        // It has to fade into the paper itself, a banner ends before.
+        let mut on = part.clone();
+        let mut known: std::collections::HashSet<usize> = part.iter().copied().collect();
+        let mut brightest = 0f32;
+        while let Some(i) = on.pop() {
+            brightest = brightest.max(bg[i]);
+            on.extend(around(i).filter(|&j| bg[j] >= DEEPEST && (bg[j] - bg[i]).abs() <= 20. && known.insert(j)));
+        }
+        if brightest < paper - 20. {
+            continue;
+        }
+        // From the edge of the page inwards, always on from the darkest place reached so far.
+        let mut reached = std::collections::HashSet::new();
+        let mut open: std::collections::BinaryHeap<_> = part
+            .iter()
+            .filter(|&&i| i % nx == 0 || i % nx + 1 == nx || i < nx || i + nx >= bg.len())
+            .map(|&i| (std::cmp::Reverse(bg[i] as u8), i))
+            .collect();
+        while let Some((std::cmp::Reverse(level), i)) = open.pop() {
+            if reached.insert(i) {
+                let on = around(i).filter(|&j| dark(j) && slow(i, j) && bg[j] + 3. >= level as f32);
+                open.extend(on.map(|j| (std::cmp::Reverse(level.max(bg[j] as u8)), j)));
+            }
+        }
+        if (part.len() - reached.len()) * 100 <= part.len() {
+            // What was not reached is a small field.
+            reached.iter().for_each(|i| shadow[*i] = true);
+        }
+    }
+    shadow
+}
+
+/// Paper in coloured light: too coloured pixels are not made white, so a part of the page would
+/// stay dark in the middle of white.
+fn coloured_light(img: &RgbImage, gray: &[u8], bg: &[f32], shadow: &[bool], tile: usize, nx: usize) -> bool {
+    let mut tones: Vec<f32> = bg.iter().copied().filter(|v| *v >= 145.).collect();
+    tones.sort_by(f32::total_cmp);
+    let Some(&bright) = tones.get(tones.len() * 3 / 4) else { return true };
+    // Number of pixels and the coloured ones, in the bright paper and in the shadow.
+    let mut seen = [[0usize; 2]; 2];
+    for (x, y, p) in img.enumerate_pixels().step_by(7) {
+        let i = (y as usize / tile) * nx + x as usize / tile;
+        if (shadow[i] || bg[i] >= bright) && (gray[y as usize * img.width() as usize + x as usize] as f32 - bg[i]).abs() <= 10. {
+            let spread = p.0.iter().max().unwrap() - p.0.iter().min().unwrap();
+            seen[shadow[i] as usize][0] += 1;
+            seen[shadow[i] as usize][1] += (spread > 24) as usize;
+        }
+    }
+    let [[paper, coloured], [dark, tinted]] = seen;
+    coloured * 2 > paper || tinted * 10 > dark
+}
+
 /// Tiles without any paper, no more than three each way: a punch hole on a dark lid, a blot.
 /// Around them the paper is as bright as next to them.
-fn bridge_dark_spots(bg: &mut [f32], nx: usize, ny: usize) {
+fn bridge_dark_spots(bg: &mut [f32], shadow: &mut [bool], nx: usize, ny: usize) {
     let mut seen = vec![false; bg.len()];
     for start in 0..bg.len() {
-        if seen[start] || bg[start] >= 145. {
+        if seen[start] || bg[start] >= 145. || shadow[start] {
             continue;
         }
         seen[start] = true;
@@ -445,7 +579,7 @@ fn bridge_dark_spots(bg: &mut [f32], nx: usize, ny: usize) {
             k += 1;
             [x0, y0, x1, y1] = [x0.min(x), y0.min(y), x1.max(x), y1.max(y)];
             for (i, j) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
-                if i < nx && j < ny && !seen[j * nx + i] && bg[j * nx + i] < 145. {
+                if i < nx && j < ny && !seen[j * nx + i] && bg[j * nx + i] < 145. && !shadow[j * nx + i] {
                     seen[j * nx + i] = true;
                     spot.push(j * nx + i);
                 }
@@ -455,10 +589,10 @@ fn bridge_dark_spots(bg: &mut [f32], nx: usize, ny: usize) {
             continue;
         }
         let rim = (y0.saturating_sub(1)..=(y1 + 1).min(ny - 1)).flat_map(|y| (x0.saturating_sub(1)..=(x1 + 1).min(nx - 1)).map(move |x| y * nx + x));
-        let mut paper: Vec<f32> = rim.map(|i| bg[i]).filter(|v| *v >= 145.).collect();
+        let mut paper: Vec<f32> = rim.filter(|&i| bg[i] >= 145. || shadow[i]).map(|i| bg[i]).collect();
         paper.sort_by(f32::total_cmp);
         if let Some(v) = paper.get(paper.len() / 2) {
-            spot.iter().for_each(|i| bg[*i] = *v);
+            spot.iter().for_each(|i| (bg[*i], shadow[*i]) = (*v, *v < 145.));
         }
     }
 }
@@ -2036,6 +2170,84 @@ pub(crate) mod tests {
     }
 
     /// A punch hole on a dark lid used to get a grey square around it.
+    /// A photo with the upper part of the sheet in a deep shadow, and what only looks like it.
+    #[test]
+    fn deep_shadows_become_paper() {
+        type Tone<'a> = &'a dyn Fn(u32, u32) -> f32;
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 5) as f32;
+        let page = |light: [f32; 3], tone: Tone| RgbImage::from_fn(1240, 1754, |x, y| Rgb(light.map(|l| (l * (tone(x, y) + grain(x, y))) as u8)));
+        let white = [1.; 3];
+        let ink = |x: u32, y: u32| y > 60 && (120..900).contains(&x) && y % 50 < 14 && x % 20 < 6;
+        let ramp = |deepest: f32, long: f32, y: u32| deepest + (222. - deepest) * (y as f32 / long).min(1.);
+        for (deepest, long, bar) in [(90., 1754., 0), (110., 1754., 0), (132., 1754., 0), (100., 600., 0), (95., 1000., 60)] {
+            let black = |x: u32, y: u32| (200..200 + bar).contains(&y) && (100..1100).contains(&x);
+            let mut img = page(white, &|x, y| if ink(x, y) || black(x, y) { ramp(deepest, long, y) / 5. } else { ramp(deepest, long, y) });
+            level_photo(&mut img, 150.);
+            let near = |x: u32, y: u32| (170..230 + bar).contains(&y) && bar > 0 && (70..1130).contains(&x);
+            let left = img.enumerate_pixels().filter(|(x, y, p)| !ink(*x, *y) && !near(*x, *y) && p[0] < 235).count();
+            assert!(left < 1240 * 1754 / 300, "{deepest} {long} {bar}: {left} grey");
+            assert!(img.enumerate_pixels().filter(|(x, y, _)| ink(*x, *y)).all(|(.., p)| p[0] < 110), "{deepest}: print stays");
+        }
+        // A field in the shadow stays while the paper around it becomes white.
+        let field = |x: u32, y: u32| (400..900).contains(&x) && (200..420).contains(&y);
+        let mut img = page(white, &|x, y| ramp(105., 1400., y) * if field(x, y) { 0.78 } else { 1. });
+        level_photo(&mut img, 150.);
+        assert!(img.get_pixel(650, 300)[0] < 125 && img.get_pixel(200, 300)[0] > 240, "{:?} {:?}", img.get_pixel(650, 300), img.get_pixel(200, 300));
+
+        // Lightly tinted boxes at the edge of the sheet and a small one inside.
+        type Area = (std::ops::Range<u32>, std::ops::Range<u32>);
+        let boxes: [(f32, f32, Area); 4] = [
+            (0.9, 1000., (0..300, 0..130)),
+            (0.88, 1000., (0..600, 0..600)),
+            (0.92, 1000., (0..1240, 0..130)),
+            (0.88, 1300., (500..584, 200..263)),
+        ];
+        for (tint, long, (across, down)) in boxes {
+            let mut img = page(white, &|x, y| ramp(105., long, y) * if across.contains(&x) && down.contains(&y) { tint } else { 1. });
+            let (x, y) = ((across.start + across.end) / 2, (down.start + down.end) / 2);
+            let old = *img.get_pixel(x, y);
+            level_photo(&mut img, 150.);
+            assert!(img.get_pixel(x, y)[0].abs_diff(old[0]) < 12, "{tint} {across:?}: {old:?} {:?}", img.get_pixel(x, y));
+        }
+
+        let lid = |_: u32, y: u32| if y < 150 { 120. } else { 230. };
+        let picture = |x: u32, y: u32| if y < 500 { 95. + ((x / 40 * 37 + y / 40 * 53) % 44) as f32 } else { 230. };
+        let inside = |x: u32, y: u32| if (400..800).contains(&x) && (600..900).contains(&y) { 125. } else { 230. };
+        let clouds = |x: u32, y: u32| 105. + 22. * (x as f32 / 90.).sin() * (y as f32 / 70.).cos() + (y as f32 - 300.).max(0.) / 2.;
+        let banner = |x: u32, y: u32| if y % 30 < 15 && (60..150).contains(&y) && (120..700).contains(&x) && x % 12 < 2 { 245. } else { ramp(95., 450., y) };
+        let warm = |_: u32, y: u32| ramp(95., 1000., y);
+        let sky = |_: u32, y: u32| if y < 500 { 90. + y as f32 / 5. } else { 226. };
+        let cases: [(&str, [f32; 3], Tone, _); 7] = [
+            ("sky", white, &sky, 0..220),
+            ("lid", white, &lid, 0..120),
+            ("picture", white, &picture, 0..460),
+            ("field", white, &inside, 640..860),
+            ("clouds", white, &clouds, 0..300),
+            ("banner", white, &banner, 60..150),
+            ("warm light", [1., 0.93, 0.84], &warm, 0..300),
+        ];
+        for (name, light, tone, part) in cases {
+            let old = page(light, tone);
+            let mut img = old.clone();
+            level_photo(&mut img, 150.);
+            let same = (450..750).flat_map(|x| part.clone().map(move |y| (x, y))).filter(|(x, y)| img.get_pixel(*x, *y) == old.get_pixel(*x, *y)).count();
+            assert!(same * 100 >= 300 * part.len() * 97, "{name}: {same} of {}", 300 * part.len());
+        }
+        // Blue light in the shadow only: no patchwork of white and grey.
+        let old = RgbImage::from_fn(1240, 1754, |x, y| {
+            let (t, blue) = (ramp(100., 1100., y) + grain(x, y), (1. - y as f32 / 1100.).max(0.));
+            Rgb([t * (1. - 0.15 * blue), t, t * (1. + 0.12 * blue)].map(|v| v as u8))
+        });
+        let mut img = old.clone();
+        level_photo(&mut img, 150.);
+        assert!((0..1240).all(|x| (0..250).all(|y| img.get_pixel(x, y) == old.get_pixel(x, y))), "blue shadow");
+        // From the scanner nothing of this is a shadow.
+        let old = page(white, &warm);
+        let mut img = old.clone();
+        level(&mut img, 150.);
+        assert_eq!(img.get_pixel(600, 100), old.get_pixel(600, 100));
+    }
+
     #[test]
     fn level_leaves_no_square_around_a_dark_spot() {
         let inside = |x: u32, y: u32| (x as f32 - 141.).hypot(y as f32 - 260.) <= 36.;

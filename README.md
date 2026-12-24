@@ -96,7 +96,7 @@ The scripts are in [tests](tests), see [Development](#development).
 The accurate mode is ahead overall here, while the fast one was slightly better on photos. The gap is small: try both on
 your own scans. The accurate mode is the default because quality comes first.
 
-**What does not work yet:** on photos with a strong shadow a grey strip can stay at the edge. Single specks of dust right next to the
+**What does not work yet:** on photos a shadow with a hard rim, or one that is nearly black, can stay grey. Single specks of dust right next to the
 print stay as well, so that no punctuation is lost. Where the back shows through strongly, single mirrored words can still end up in the text.
 
 | | Paperless-ngx alone (3.6, default settings) | With OCR Hot Folder in front |

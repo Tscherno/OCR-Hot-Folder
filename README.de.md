@@ -96,7 +96,7 @@ Server mit vier Kernen: die Erkennung von Paperless-ngx 3.6 (OCRmyPDF) mit Stand
 Das genaue Lesen liegt hier insgesamt vorn, auf Fotos war der schnelle Modus knapp besser. Der Abstand ist klein:
 Probiere beide mit eigenen Scans. Voreingestellt ist das genaue Lesen, weil Qualität vorgeht.
 
-**Was noch nicht klappt:** Auf Fotos mit starkem Schatten kann am Rand ein grauer Streifen bleiben. Einzelne Staubkörner dicht neben der
+**Was noch nicht klappt:** Auf Fotos kann ein Schatten mit harter Kante oder ein fast schwarzer Schatten grau bleiben. Einzelne Staubkörner dicht neben der
 Schrift bleiben ebenfalls stehen, damit keine Satzzeichen verloren gehen. Scheint die Rückseite stark durch, können einzelne gespiegelte Wörter im Text landen.
 
 | | Paperless-ngx allein (3.6, Standardeinstellungen) | Mit OCR Hot Folder davor |
