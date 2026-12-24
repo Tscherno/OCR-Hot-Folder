@@ -10,7 +10,7 @@ use crate::ocr::{self, PageText};
 use crate::tr;
 use chrono::{Datelike, Timelike};
 use image::{imageops, RgbImage};
-use pdf_writer::types::{CidFontType, FontFlags, OutputIntentSubtype, SystemInfo, TextRenderingMode, UnicodeCmap};
+use pdf_writer::types::{CidFontType, FontFlags, OutputIntentSubtype, Predictor, SystemInfo, TextRenderingMode, UnicodeCmap};
 use pdf_writer::{Content, Date, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use std::collections::HashMap;
 
@@ -382,30 +382,242 @@ fn srgb_icc() -> Vec<u8> {
 }
 
 enum Encoded {
-    Lossless { data: Vec<u8>, gray: bool },
+    /// `filtered`: with PNG filters.
+    Lossless { data: Vec<u8>, gray: bool, filtered: bool },
     Jpeg { data: Vec<u8>, gray: bool },
-    Bilevel { data: Vec<u8> },
+    Bilevel(OneBit),
+}
+
+/// Rows of one bit per pixel, 0 is black: fax compressed (CCITT group 4), or Flate where
+/// that is shorter. Both keep every pixel. Not JBIG2, which has a bad name in archives.
+struct OneBit {
+    data: Vec<u8>,
+    fax: bool,
+}
+
+impl OneBit {
+    fn new(raw: &[u8], w: u32, h: u32) -> OneBit {
+        let flate = OneBit { data: miniz_oxide::deflate::compress_to_vec_zlib(raw, 7), fax: false };
+        let Some(width) = u16::try_from(w).ok().filter(|w| *w < 1 << 15) else { return flate };
+        let mut fax = fax::encoder::Encoder::new(fax::VecWriter::new());
+        for row in raw.chunks(w.div_ceil(8) as usize).take(h as usize) {
+            let dots = (0..w as usize).map(|x| if row[x / 8] & (0x80 >> (x % 8)) == 0 { fax::Color::Black } else { fax::Color::White });
+            let Ok(()) = fax.encode_line(dots, width);
+        }
+        let Ok(writer) = fax.finish();
+        let data = writer.finish();
+        if data.len() < flate.data.len() { OneBit { data, fax: true } } else { flate }
+    }
+
+    fn describe(&self, x: &mut pdf_writer::writers::ImageXObject, w: u32, h: u32) {
+        if self.fax {
+            x.filter(Filter::CcittFaxDecode);
+            x.decode_parms().k(-1).columns(w as i32).rows(h as i32);
+        } else {
+            x.filter(Filter::FlateDecode);
+        }
+        x.width(w as i32);
+        x.height(h as i32);
+        x.bits_per_component(1);
+    }
+}
+
+/// A page of nothing but black print on white, as one bit per pixel in twice the resolution:
+/// that keeps the smooth edges, without the shadows of a JPEG and at a fraction of its size.
+/// None if anything would be lost by it: shades and pictures.
+fn fine_print(g: &image::GrayImage) -> Option<(Vec<u8>, u32, u32)> {
+    const BLOCK: usize = 16;
+    let (w, h) = (g.width() as usize, g.height() as usize);
+    let g = g.as_raw();
+    let row = (2 * w).div_ceil(8);
+    let mut raw = vec![0xFFu8; row * 2 * h];
+    let (nx, ny) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
+    // How much darker or brighter a block becomes, and its pixels that vanish.
+    let (mut change, mut lost) = (vec![0i32; nx * ny], vec![0u32; nx * ny]);
+    // Cubic interpolation (Catmull-Rom) a quarter of a pixel beside the middle, times 128.
+    const NEAR: [i32; 4] = [-9, 111, 29, -3];
+    let mut line = vec![0i32; w + 4];
+    for y in 0..h {
+        for lower in 0..2 {
+            // The upper half looks at the rows y+1, y, y-1, y-2, the lower one at y-1 to y+2.
+            let rows: [&[u8]; 4] = std::array::from_fn(|i| {
+                let r = if lower == 1 { (y + i).saturating_sub(1) } else { (y + 1).saturating_sub(i) }.min(h - 1);
+                &g[r * w..(r + 1) * w]
+            });
+            // Two more pixels on either side.
+            for x in 0..w {
+                line[x + 2] = (0..4).map(|i| NEAR[i] * i32::from(rows[i][x])).sum();
+            }
+            (line[0], line[1], line[w + 2], line[w + 3]) = (line[2], line[2], line[w + 1], line[w + 1]);
+            let bits = &mut raw[(2 * y + lower) * row..][..row];
+            for x in 0..w {
+                let around = &line[x..x + 5];
+                let left: i32 = (0..4).map(|i| NEAR[i] * around[3 - i]).sum();
+                let right: i32 = (0..4).map(|i| NEAR[i] * around[1 + i]).sum();
+                for (x2, v) in [(2 * x, left), (2 * x + 1, right)] {
+                    // Darker than 127.5
+                    if v < 255 * 64 * 128 {
+                        bits[x2 / 8] &= !(0x80 >> (x2 % 8));
+                        change[y / BLOCK * nx + x / BLOCK] -= 255;
+                    }
+                }
+            }
+        }
+        for x in 0..w {
+            let v = g[y * w + x];
+            change[y / BLOCK * nx + x / BLOCK] += 4 * (255 - i32::from(v));
+        }
+    }
+    // Measured: black-and-white scans stay below 14, with single blocks up to 18; grey areas
+    // begin at 24.
+    let mut changes: Vec<i32> = change.iter().map(|c| c.abs() / (4 * BLOCK * BLOCK) as i32).collect();
+    changes.sort_unstable();
+    let most = |share: usize| changes[changes.len() - 1 - changes.len() / share];
+    if most(usize::MAX) > 20 || most(1000) > 14 {
+        return None;
+    }
+    // Thin strokes may have vanished or run together. The rim of the sheet does not count, it is often half covered.
+    let first = raw.clone();
+    let black = |raw: &[u8], x: usize, y: usize| raw[y * row + x / 8] & (0x80 >> (x % 8)) == 0;
+    // Is anything of that colour left within so many quarters around the pixel?
+    let near = |raw: &[u8], x: usize, y: usize, ink: bool, far: usize| {
+        black(raw, 2 * x, 2 * y) == ink || (2 * y - far..2 * y + 2 + far).any(|y| (2 * x - far..2 * x + 2 + far).any(|x| black(raw, x, y) == ink))
+    };
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let at = |x: usize, y: usize| i32::from(g[y * w + x]);
+            let v = at(x, y);
+            let is = (0..4).filter(|i| black(&first, 2 * x + i % 2, 2 * y + i / 2)).count() as i32;
+            // The middle of a thin stroke: lighter on both sides (or darker, for a white one).
+            let stroke = |sign: i32| {
+                [(1, 0, 0), (0, 1, 0), (1, 1, 16), (1, -1, 16)].iter().any(|&(dx, dy, least)| {
+                    let side = |s: isize| sign * (at(x.wrapping_add_signed(s * dx), y.wrapping_add_signed(s * dy)) - v);
+                    let (a, b) = (side(1), side(-1));
+                    a.min(b) >= least && a.max(b) >= 32
+                })
+            };
+            let gone = if v < 238 && is == 0 && !near(&first, x, y, true, 4) {
+                Some(true)
+            } else if v > 17 && is == 4 && !near(&first, x, y, false, 4) {
+                Some(false)
+            } else {
+                None
+            };
+            let thin = is == 0 && v <= 208 && stroke(1) || is == 4 && v >= 47 && stroke(-1);
+            // Black in quarters of the pixel, times 255: a whole quarter off or more. The pale rims
+            // of thin rules count, without them those look patchy.
+            let off = (4 * (255 - v) - 255 * is).abs() > 254;
+            if gone.is_none() && !thin && !off {
+                continue;
+            }
+            let shade = (4 * (255 - v) + 127) / 255;
+            let parts = match gone {
+                Some(true) => shade.max(1),
+                Some(false) => shade.min(3),
+                None => shade,
+            } as usize;
+            // Drawn again: as much of the pixel as its shade tells, where it is darkest. Equal
+            // quarters are taken along the line, not across it.
+            let flat = (at(x - 1, y) - v).abs() + (at(x + 1, y) - v).abs() < (at(x, y - 1) - v).abs() + (at(x, y + 1) - v).abs();
+            let mut quarters: [(i32, usize); 4] = std::array::from_fn(|i| {
+                let (right, lower) = if flat { (i % 2, i / 2) } else { (i / 2, i % 2) };
+                let from = |c: usize, d: usize, far: usize| if far == 1 { c + d - 1 } else { c + 1 - d };
+                let sum = (0..16).map(|k| NEAR[k % 4] * NEAR[k / 4] * at(from(x, k % 4, right), from(y, k / 4, lower))).sum();
+                (sum, i)
+            });
+            quarters.sort_unstable();
+            for (k, &(_, i)) in quarters.iter().enumerate() {
+                let (right, lower) = if flat { (i % 2, i / 2) } else { (i / 2, i % 2) };
+                let (x, y) = (2 * x + right, 2 * y + lower);
+                let bit = 0x80 >> (x % 8);
+                if k < parts { raw[y * row + x / 8] &= !bit } else { raw[y * row + x / 8] |= bit }
+            }
+            lost[y / BLOCK * nx + x / BLOCK] += u32::from(gone.is_some());
+        }
+    }
+    // Clearly grey or bright, and still nothing of it to be seen.
+    let mut missing = 0;
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let v = g[y * w + x];
+            missing += u32::from(v <= 191 && !near(&raw, x, y, true, 2) || v >= 64 && !near(&raw, x, y, false, 2));
+        }
+    }
+    // Blocks full of vanished pixels are no lines but a shade.
+    let kept = missing <= 20 && lost.iter().filter(|n| **n >= 96).count() <= 2;
+    kept.then_some((raw, 2 * w as u32, 2 * h as u32))
+}
+
+/// Rows with the difference to their neighbours where that is shorter (PNG filters): the same
+/// pixels, but far easier to compress.
+fn predicted(raw: &[u8], row: usize, step: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / row.max(1) + 1);
+    let blank = vec![0u8; row];
+    let mut above = &blank[..];
+    let mut tries: [Vec<u8>; 5] = Default::default();
+    for line in raw.chunks(row) {
+        let left = |i: usize| if i >= step { line[i - step] } else { 0 };
+        let corner = |i: usize| if i >= step { above[i - step] } else { 0 };
+        for (kind, t) in tries.iter_mut().enumerate() {
+            t.clear();
+            t.extend((0..line.len()).map(|i| {
+                line[i].wrapping_sub(match kind {
+                    0 => 0,
+                    1 => left(i),
+                    2 => above[i],
+                    3 => ((u16::from(left(i)) + u16::from(above[i])) / 2) as u8,
+                    _ => {
+                        let (a, b, c) = (i32::from(left(i)), i32::from(above[i]), i32::from(corner(i)));
+                        let [pa, pb, pc] = [a, b, c].map(|v| (a + b - c - v).abs());
+                        (if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }) as u8
+                    }
+                })
+            }));
+        }
+        let cost = |t: &[u8]| t.iter().map(|v| u64::from((*v as i8).unsigned_abs())).sum::<u64>();
+        let (kind, best) = tries.iter().enumerate().min_by_key(|(_, t)| cost(t)).expect("five");
+        out.push(kind as u8);
+        out.extend(best);
+        above = line;
+    }
+    out
 }
 
 /// `keep_gray`: a page converted to grey keeps its shades, even if there are only a few.
-fn encode(img: &RgbImage, quality: u8, keep_gray: bool) -> Result<(Encoded, u32, u32), String> {
+/// `fine`: the original was black and white, it may be kept so in twice the resolution.
+fn encode(img: &RgbImage, quality: u8, keep_gray: bool, fine: bool) -> Result<(Encoded, u32, u32), String> {
     let (w, h) = img.dimensions();
-    if !keep_gray && ocr::is_bilevel(img) {
-        // 1 bit per pixel, Flate compressed (lossless, no JPEG shadows).
+    let grayish = ocr::is_grayish(img);
+    let bilevel = !keep_gray && ocr::is_bilevel(img);
+    let pack = |ink: &[bool]| {
         let row = w.div_ceil(8) as usize;
         let mut raw = vec![0u8; row * h as usize];
-        // Isolated pixels and bumps are removed from black-and-white pages.
-        let mut ink: Vec<bool> = imageops::grayscale(img).as_raw().iter().map(|v| *v <= 127).collect();
-        crate::cleanup::filter_pimples(&mut ink, w as usize, h as usize);
         for (i, b) in ink.iter().enumerate() {
             if !*b {
                 let (x, y) = (i as u32 % w, i as u32 / w);
                 raw[y as usize * row + x as usize / 8] |= 0x80 >> (x % 8);
             }
         }
-        return Ok((Encoded::Bilevel { data: miniz_oxide::deflate::compress_to_vec_zlib(&raw, 7) }, w, h));
+        OneBit::new(&raw, w, h)
+    };
+    // As black print: used unless a JPEG is smaller, as it can be with screened pictures.
+    let mut print = None;
+    if fine && !keep_gray && grayish {
+        let g = imageops::grayscale(img);
+        if g.as_raw().iter().any(|v| !matches!(v, 0 | 255)) {
+            print = fine_print(&g).map(|(raw, w, h)| (OneBit::new(&raw, w, h), w, h));
+        } else if !bilevel {
+            // Never straightened: exactly the pixels of the original.
+            print = Some((pack(&g.as_raw().iter().map(|v| *v == 0).collect::<Vec<_>>()), w, h));
+        }
     }
-    let gray = keep_gray || ocr::is_grayish(img);
+    if bilevel && print.is_none() {
+        // 1 bit per pixel (no JPEG shadows). Isolated pixels and bumps are removed.
+        let mut ink: Vec<bool> = imageops::grayscale(img).as_raw().iter().map(|v| *v <= 127).collect();
+        crate::cleanup::filter_pimples(&mut ink, w as usize, h as usize);
+        return Ok((Encoded::Bilevel(pack(&ink)), w, h));
+    }
+    let gray = keep_gray || grayish;
     let mut data = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, quality.clamp(5, 100));
     if gray {
@@ -414,7 +626,11 @@ fn encode(img: &RgbImage, quality: u8, keep_gray: bool) -> Result<(Encoded, u32,
     } else {
         enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
     }
-    Ok((Encoded::Jpeg { data, gray }, w, h))
+    let data = crate::jpeg::repack(data);
+    match print {
+        Some((bits, w, h)) if bits.data.len() <= data.len() => Ok((Encoded::Bilevel(bits), w, h)),
+        _ => Ok((Encoded::Jpeg { data, gray }, w, h)),
+    }
 }
 
 /// Creation date with offset for XMP, e.g. 2026-12-13T18:52:54+01:00, and the same instant
@@ -452,7 +668,7 @@ xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:xmp=\"http://ns.adobe.com/xap/1
 /// Encode and write pages in one go (tests).
 #[cfg(test)]
 pub fn write_pdf(path: &std::path::Path, pages: &[PdfPage], o: &PdfOptions) -> Result<(), String> {
-    let encoded = pages.iter().map(|p| Ok((encode_page(p.img, p.dpi, o)?, p.text))).collect::<Result<Vec<_>, String>>()?;
+    let encoded = pages.iter().map(|p| Ok((encode_page(p.img, p.dpi, false, o)?, p.text))).collect::<Result<Vec<_>, String>>()?;
     std::fs::write(path, pdf(&encoded, o)?).map_err(|e| e.to_string())
 }
 
@@ -465,12 +681,14 @@ pub struct EncodedPage {
     enc: Encoded,
     iw: u32,
     ih: u32,
-    layers: Option<(Vec<u8>, u32, u32, [f32; 3])>,
+    layers: Option<(OneBit, u32, u32, [f32; 3])>,
 }
 
 /// Clean up, reduce and compress a page image for a PDF with the options `o`. The text
 /// layer is added when the PDF is written, so the image can be dropped right away.
-pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<EncodedPage, String> {
+///
+/// `ink`: the original has only black and white, all shades come from straightening it.
+pub fn encode_page(picture: &RgbImage, dpi: f32, ink: bool, o: &PdfOptions) -> Result<EncodedPage, String> {
     // Points per pixel. Page boxes stay within 3..14400 units (PDF/A, and readers' limits for all PDFs).
     let (short, long) = (picture.width().min(picture.height()).max(1) as f32, picture.width().max(picture.height()).max(1) as f32);
     let k = (72.0 / dpi.max(1.0)).max(3.0 / short).min(14400.0 / long);
@@ -483,7 +701,11 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<Encod
         } else {
             picture.as_raw()
         };
-        let enc = Encoded::Lossless { data: miniz_oxide::deflate::compress_to_vec_zlib(raw, 6), gray: o.grayscale };
+        let parts = if o.grayscale { 1 } else { 3 };
+        // Which one is shorter depends on the paper: often the filters, not with flat areas.
+        let [with, without] = [&predicted(raw, picture.width() as usize * parts, parts)[..], raw].map(|raw| miniz_oxide::deflate::compress_to_vec_zlib(raw, 6));
+        let filtered = with.len() < without.len();
+        let enc = Encoded::Lossless { data: if filtered { with } else { without }, gray: o.grayscale, filtered };
         return Ok(EncodedPage { pw, ph, k, enc, iw: picture.width(), ih: picture.height(), layers: None });
     }
     let (quality, cap_dpi) = picture_settings(o.size);
@@ -491,6 +713,12 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<Encod
     let to_gray = o.grayscale && !bilevel;
     // Coloured pages keep their shades; grey ones are stored as without the option.
     let keep_gray = to_gray && !ocr::is_grayish(picture);
+    // Nothing to clean on a page without shades, that would only cost it its hairlines.
+    if ink && o.size == PdfSize::Balanced && !keep_gray && dpi <= cap_dpi * 1.05 {
+        if let (enc @ Encoded::Bilevel(_), iw, ih) = encode(picture, quality, false, true)? {
+            return Ok(EncodedPage { pw, ph, k, enc, iw, ih, layers: None });
+        }
+    }
     // Paper texture is filtered and the colour channels are aligned.
     let mut page = picture.clone();
     if !bilevel {
@@ -518,7 +746,7 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, o: &PdfOptions) -> Result<Encod
         let s = cap_dpi / page_dpi;
         page = imageops::resize(&page, ((page.width() as f32 * s) as u32).max(1), ((page.height() as f32 * s) as u32).max(1), imageops::FilterType::Triangle);
     }
-    let (enc, iw, ih) = encode(&page, quality, keep_gray)?;
+    let (enc, iw, ih) = encode(&page, quality, keep_gray, ink && o.size == PdfSize::Balanced)?;
     Ok(EncodedPage { pw, ph, k, enc, iw, ih, layers })
 }
 
@@ -555,9 +783,12 @@ pub fn pdf(pages: &[(EncodedPage, Option<&PageText>)], o: &PdfOptions) -> Result
         let (pw, ph, k) = (ep.pw, ep.ph, ep.k);
         let (enc, iw, ih) = (&ep.enc, ep.iw, ep.ih);
         match enc {
-            Encoded::Lossless { data, gray } => {
+            Encoded::Lossless { data, gray, filtered } => {
                 let mut x = pdf.image_xobject(img_id, data);
                 x.filter(Filter::FlateDecode);
+                if *filtered {
+                    x.decode_parms().predictor(Predictor::PngOptimum).colors(if *gray { 1 } else { 3 }).bits_per_component(8).columns(iw as i32);
+                }
                 x.width(iw as i32);
                 x.height(ih as i32);
                 if *gray {
@@ -581,23 +812,17 @@ pub fn pdf(pages: &[(EncodedPage, Option<&PageText>)], o: &PdfOptions) -> Result
                 x.bits_per_component(8);
                 x.finish();
             }
-            Encoded::Bilevel { data } => {
-                let mut x = pdf.image_xobject(img_id, data);
-                x.filter(Filter::FlateDecode);
-                x.width(iw as i32);
-                x.height(ih as i32);
+            Encoded::Bilevel(bits) => {
+                let mut x = pdf.image_xobject(img_id, &bits.data);
+                bits.describe(&mut x, iw, ih);
                 x.color_space().device_gray();
-                x.bits_per_component(1);
                 x.finish();
             }
         }
         if let Some((mask, mw, mh, _)) = &ep.layers {
-            let mut x = pdf.image_xobject(mask_id, mask);
-            x.filter(Filter::FlateDecode);
-            x.width(*mw as i32);
-            x.height(*mh as i32);
+            let mut x = pdf.image_xobject(mask_id, &mask.data);
+            mask.describe(&mut x, *mw, *mh);
             x.image_mask(true);
-            x.bits_per_component(1);
             x.finish();
         }
         let mut c = Content::new();
@@ -658,7 +883,7 @@ pub fn pdf(pages: &[(EncodedPage, Option<&PageText>)], o: &PdfOptions) -> Result
                 c.end_text();
             }
         }
-        pdf.stream(content_id, &c.finish());
+        pdf.stream(content_id, &miniz_oxide::deflate::compress_to_vec_zlib(&c.finish(), 7)).filter(Filter::FlateDecode);
         let mut p = pdf.page(page_id);
         p.media_box(Rect::new(0.0, 0.0, pw, ph));
         p.parent(tree);
@@ -815,7 +1040,7 @@ fn picture_parts(img: &RgbImage, g: &image::GrayImage, dpi: f32, thr: u8) -> Vec
 /// Split a page into a reduced background (text removed) with its resolution, and a 1-bit
 /// text mask (at most 300 dpi) with the mean text colour. Pictures and coloured print stay
 /// in the background. `img` decides what is text, `shown` (as large) is what gets saved.
-fn mrc_layers(img: &RgbImage, shown: &RgbImage, dpi: f32) -> (RgbImage, f32, Vec<u8>, u32, u32, [f32; 3]) {
+fn mrc_layers(img: &RgbImage, shown: &RgbImage, dpi: f32) -> (RgbImage, f32, OneBit, u32, u32, [f32; 3]) {
     let mut g = imageops::grayscale(img);
     let thr = ocr::otsu(&g).saturating_add(1).min(160);
     let mut kept = 0;
@@ -856,7 +1081,7 @@ fn mrc_layers(img: &RgbImage, shown: &RgbImage, dpi: f32) -> (RgbImage, f32, Vec
     let bg_dpi = if kept as f32 > 0.0005 * g.as_raw().len() as f32 { 150.0 } else { 100.0 };
     let b = bg_dpi / dpi;
     let bg = imageops::resize(&bg, ((bg.width() as f32 * b) as u32).max(1), ((bg.height() as f32 * b) as u32).max(1), imageops::FilterType::Triangle);
-    (bg, bg_dpi, miniz_oxide::deflate::compress_to_vec_zlib(&raw, 7), mw, mh, color)
+    (bg, bg_dpi, OneBit::new(&raw, mw, mh), mw, mh, color)
 }
 
 /// AES-256 (PDF 2.0 standard security handler): the password opens the file, and whoever
@@ -917,10 +1142,10 @@ mod tests {
                 let letter = (100..1100).contains(&x) && (100..1500).contains(&y) && y % 50 < 26 && x % 14 < 4;
                 image::Rgb(if letter { [25; 3] } else if (300..340).contains(&y) && (200..700).contains(&x) { mark } else { [255; 3] })
             });
-            let e = encode_page(&page, 300., &PdfOptions { grayscale: true, ..sized(PdfSize::Small) }).unwrap();
+            let e = encode_page(&page, 300., false, &PdfOptions { grayscale: true, ..sized(PdfSize::Small) }).unwrap();
             let (mask, w, h, _) = e.layers.unwrap();
             assert_eq!((w, h), (1200, 1600));
-            let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&mask).unwrap();
+            let raw = unpacked(&mask, w, h);
             let text = |x: u32, y: u32| raw[(y * w.div_ceil(8) + x / 8) as usize] & (0x80 >> (x % 8)) == 0;
             let dark = (302..324).flat_map(|y| (210..690).map(move |x| (x, y))).filter(|(x, y)| text(*x, *y)).count();
             assert!((22 * 480 / 5..22 * 480 / 2).contains(&dark), "{mark:?}: {dark}");
@@ -935,10 +1160,207 @@ mod tests {
     fn lossless_keeps_every_rgb_sample() {
         let pic = RgbImage::from_fn(60, 120, |x, y| image::Rgb([x as u8, y as u8, 217]));
         let o = sized(PdfSize::Lossless);
-        let page = encode_page(&pic, 600., &o).unwrap();
+        let page = encode_page(&pic, 600., false, &o).unwrap();
         assert_eq!((page.iw, page.ih), pic.dimensions());
-        let Encoded::Lossless { data, gray: false } = page.enc else { panic!("expected RGB Flate") };
-        assert_eq!(&miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap(), pic.as_raw());
+        let Encoded::Lossless { data, gray: false, filtered: true } = page.enc else { panic!("expected RGB Flate") };
+        assert!(data.len() < 60 * 120);
+        drop(data);
+        let e = encode_page(&pic, 72., false, &o).unwrap();
+        assert!(shown(e, 72.) == pic, "as a PDF reader sees it");
+    }
+
+    fn unpacked(b: &OneBit, w: u32, h: u32) -> Vec<u8> {
+        if !b.fax {
+            return miniz_oxide::inflate::decompress_to_vec_zlib(&b.data).unwrap();
+        }
+        let row = w.div_ceil(8) as usize;
+        let mut raw = vec![0xFF; row * h as usize];
+        let mut y = 0;
+        fax::decoder::decode_g4(b.data.iter().copied(), w as u16, Some(h as u16), |t| {
+            for (x, _) in fax::decoder::pels(t, w as u16).enumerate().filter(|(_, c)| *c == fax::Color::Black) {
+                raw[y * row + x / 8] &= !(0x80 >> (x % 8));
+            }
+            y += 1;
+        })
+        .unwrap();
+        raw
+    }
+
+    /// A page as another program (hayro) shows it.
+    fn shown(e: EncodedPage, dpi: f32) -> RgbImage {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ocr-hotfolder-test-shown-{n}-{}.pdf", std::process::id()));
+        std::fs::write(&path, pdf(&[(e, None)], &PdfOptions::default()).unwrap()).unwrap();
+        let mut page = None;
+        crate::pdfin::PdfFile::open(&path, false).unwrap().each_page(dpi, |_, img, _| page.replace(img).is_none()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        page.unwrap()
+    }
+
+    /// Something like letters, no two alike: strokes in cells of 60 x 100.
+    fn letters(x: u32, y: u32) -> bool {
+        let (cx, cy) = (x % 60, y % 100);
+        let h = (x / 60).wrapping_mul(2_654_435_761) ^ (y / 100).wrapping_mul(1_640_531_527);
+        let bit = |n: u32| h >> n & 1 == 1;
+        let slope = (cx + (h >> 8 & 31)).abs_diff(cy * (1 + (h >> 13 & 1))) < 6;
+        cy < 50 && cx < 44 && (bit(20) && cx < 10 || bit(21) && cy < 9 || bit(22) && (cx > 34) || bit(23) && (20..28).contains(&cy) || slope)
+    }
+
+    #[test]
+    fn one_bit_pages_keep_every_pixel() {
+        let mut seed = 3u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 24
+        };
+        for (w, h) in [(9, 9), (64, 50), (333, 217), (1201, 700)] {
+            for kind in 0..4 {
+                let img = RgbImage::from_fn(w, h, |x, y| {
+                    let black = match kind {
+                        0 => letters(x, y),
+                        1 => noise() < 20,
+                        // Starts and ends with black; long black stretches.
+                        2 => x < 3 || x + 2 >= w || y % 9 == 0,
+                        _ => (x + y) % 2 == 0,
+                    };
+                    image::Rgb([if black { 0 } else { 255 }; 3])
+                });
+                let mut raw = vec![0xFFu8; (w.div_ceil(8) * h) as usize];
+                img.enumerate_pixels().filter(|p| p.2.0[0] == 0).for_each(|(x, y, _)| raw[(y * w.div_ceil(8) + x / 8) as usize] &= !(0x80 >> (x % 8)));
+                let bits = OneBit::new(&raw, w, h);
+                assert!(kind != 0 || w < 300 || bits.fax, "print is fax compressed");
+                assert!(unpacked(&bits, w, h) == raw, "{w}x{h} {kind}");
+                let e = EncodedPage { pw: w as f32, ph: h as f32, k: 1., enc: Encoded::Bilevel(bits), iw: w, ih: h, layers: None };
+                assert!(shown(e, 72.) == img, "{w}x{h} {kind}: as a PDF reader sees it");
+            }
+        }
+    }
+
+    /// Print with soft edges, as after straightening a page.
+    fn soft_print() -> RgbImage {
+        let sharp = RgbImage::from_fn(2400, 3200, |x, y| {
+            let ink = (200..2200).contains(&x) && (200..3000).contains(&y) && letters(x, y);
+            image::Rgb([if ink { 0 } else { 255 }; 3])
+        });
+        imageops::resize(&sharp, 1200, 1600, imageops::FilterType::Triangle)
+    }
+
+    #[test]
+    fn soft_black_print_becomes_a_fine_one_bit_page() {
+        let page = soft_print();
+        let grey = encode_page(&page, 150., false, &PdfOptions::default()).unwrap();
+        assert!(matches!(grey.enc, Encoded::Jpeg { .. }), "a scan in shades of grey keeps them");
+        let e = encode_page(&page, 150., true, &PdfOptions::default()).unwrap();
+        assert_eq!((e.iw, e.ih), (2400, 3200));
+        assert!((e.pw - 576.).abs() < 0.01 && (e.ph - 768.).abs() < 0.01, "same sheet");
+        let Encoded::Bilevel(bits) = &e.enc else { panic!("still a JPEG") };
+        assert!(bits.fax);
+        let raw = unpacked(bits, e.iw, e.ih);
+        // Seen from the old resolution the edges are where they were, much closer than with
+        // one bit per pixel in the old resolution.
+        let (mut off, mut plain) = (0f32, 0f32);
+        for (x, y, p) in page.enumerate_pixels() {
+            let white = (0..4).filter(|i| { let (x, y) = (2 * x + i % 2, 2 * y + i / 2); raw[(y * 300 + x / 8) as usize] & (0x80 >> (x % 8)) != 0 }).count();
+            let v = f32::from(p.0[0]);
+            off += (white as f32 * 63.75 - v).powi(2);
+            plain += v.min(255. - v).powi(2);
+        }
+        assert!(off < plain / 2.5, "{off} {plain}");
+    }
+
+    #[test]
+    fn a_page_of_black_and_white_pixels_is_kept_exactly() {
+        // Too much black for a page of print.
+        let page = RgbImage::from_fn(801, 900, |x, y| image::Rgb([if letters(x, y) != ((x / 200 + y / 200) % 2 == 0) { 0 } else { 255 }; 3]));
+        assert!(!ocr::is_bilevel(&page));
+        let e = encode_page(&page, 72., true, &PdfOptions::default()).unwrap();
+        assert!(matches!(e.enc, Encoded::Bilevel(_)));
+        assert!(shown(e, 72.) == page);
+        // Noise is smaller as a JPEG, of whatever quality.
+        let noise = RgbImage::from_fn(800, 800, |x, y| image::Rgb([if (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(1_640_531_527)).wrapping_mul(0x9E37_79B1) >> 31 == 0 { 0 } else { 255 }; 3]));
+        let e = encode_page(&noise, 300., true, &PdfOptions::default()).unwrap();
+        let size = match &e.enc { Encoded::Bilevel(b) => b.data.len(), Encoded::Jpeg { data, .. } => data.len(), _ => panic!() };
+        assert!(size <= 100 * 800 + 200, "{size}");
+    }
+
+    /// Reduced scans turn hairlines and dots into pale grey, which must not become white.
+    #[test]
+    fn hairlines_are_drawn_again() {
+        let plain = soft_print();
+        for shade in [100, 118, 127, 128, 160, 191, 220] {
+            for ink in [true, false] {
+                let dot = |x: u32, y: u32| (100..1100).contains(&x) && (y == 1560 || y == 1570 && x % 4 == 0) || x == 90 && (1300..1590).contains(&y);
+                let mut page = plain.clone();
+                for (x, y, c) in page.enumerate_pixels_mut() {
+                    if !ink && (1540..1595).contains(&y) || !ink && x < 100 && y > 1200 {
+                        c.0 = [0; 3];
+                    }
+                    if dot(x, y) {
+                        c.0 = [if ink { shade } else { 255 - shade }; 3];
+                    }
+                }
+                let e = encode_page(&page, 150., true, &PdfOptions::default()).unwrap();
+                let Encoded::Bilevel(bits) = &e.enc else { panic!("{shade} {ink}: still a JPEG") };
+                let raw = unpacked(bits, e.iw, e.ih);
+                let mut drawn = [0u32; 2];
+                for (x, y, _) in page.enumerate_pixels().filter(|(x, y, _)| dot(*x, *y) && (*x == 90) != (*y == 1560)) {
+                    let n = (0..4).filter(|i| { let (x, y) = (2 * x + i % 2, 2 * y + i / 2); (raw[(y * 300 + x / 8) as usize] & (0x80 >> (x % 8)) == 0) == ink }).count() as u32;
+                    assert!(n > 0, "{shade} {ink}: gone at {x} {y}");
+                    drawn[(x == 90) as usize] += n;
+                }
+                // As heavy as before, by at most half a quarter of a pixel. Darker ones never vanish.
+                let heavy = drawn[1] as f32 / 290. / 4.;
+                assert!(shade < 108 || (heavy - (255 - shade) as f32 / 255.).abs() < 0.14, "{shade} {ink}: {heavy}");
+            }
+        }
+    }
+
+    /// Thin strokes right beside thick ones, as in small print with serifs and double rules.
+    #[test]
+    fn thin_strokes_beside_thick_ones_are_kept() {
+        let mut page = soft_print();
+        for (x, y, c) in page.enumerate_pixels_mut().filter(|(x, y, _)| (100..1100).contains(x) && (1550..1580).contains(y)) {
+            let ink = match y {
+                1555..=1557 => 0,
+                1558 => 191,
+                1559 => 159,
+                // A row of "H": stems with a thin bar between them
+                1565..=1575 if x % 8 < 2 => 0,
+                1570 if x % 16 < 8 => 159,
+                _ => 255,
+            };
+            c.0 = [ink; 3];
+        }
+        let e = encode_page(&page, 150., true, &PdfOptions::default()).unwrap();
+        let Encoded::Bilevel(bits) = &e.enc else { panic!("still a JPEG") };
+        let raw = unpacked(bits, e.iw, e.ih);
+        let ink = |x: u32, y: u32| raw[(y * 300 + x / 8) as usize] & (0x80 >> (x % 8)) == 0;
+        for x in 220..2180 {
+            assert!(ink(x, 3118) != ink(x, 3119), "one unbroken row beside the rule, at {x}");
+            assert!((3114..3118).any(|y| !ink(x, y)), "apart from the rule, at {x}");
+            if x / 2 % 16 < 8 {
+                let x = x / 2 * 2;
+                assert!((0..4).any(|i| ink(x + i % 2, 3140 + i / 2)), "the bar of the H at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_one_bit_would_lose_stays_a_picture() {
+        let picture = |page: &RgbImage, what: &str| {
+            let e = encode_page(page, 150., true, &PdfOptions::default()).unwrap();
+            assert!(matches!(e.enc, Encoded::Jpeg { .. }), "{what}");
+        };
+        let changed = |f: &dyn Fn(u32, u32, u8) -> [u8; 3]| {
+            let mut p = soft_print();
+            p.enumerate_pixels_mut().for_each(|(x, y, c)| c.0 = f(x, y, c.0[0]));
+            p
+        };
+        picture(&changed(&|x, y, v| [if x < 300 && y < 80 { 215 } else { v }; 3]), "a grey box");
+        picture(&changed(&|_, _, v| [v.max(90); 3]), "grey print");
+        picture(&changed(&|x, y, v| if x < 300 && y < 80 { [200, 40, 40] } else { [v; 3] }), "a red stamp");
+        picture(&changed(&|x, y, v| [if x < 160 && y < 80 { 40 + x as u8 } else { v }; 3]), "a small photo");
     }
 
     #[test]
@@ -956,9 +1378,12 @@ mod tests {
         let bw = black_and_white(&page);
         for size in [PdfSize::Lossless, PdfSize::Balanced, PdfSize::Small] {
             let o = PdfOptions { grayscale: true, ..sized(size) };
-            let e = encode_page(&page, 150., &o).unwrap();
+            let e = encode_page(&page, 150., false, &o).unwrap();
             let shades = match &e.enc {
-                Encoded::Lossless { data, gray: true } => miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap(),
+                Encoded::Lossless { gray: true, .. } => {
+                    let e = encode_page(&page, 72., false, &o).unwrap();
+                    shown(e, 72.).pixels().map(|p| p.0[0]).collect()
+                }
                 Encoded::Jpeg { data, gray: true } => {
                     let i = image::load_from_memory(data).unwrap();
                     assert!(matches!(i, image::DynamicImage::ImageLuma8(_)), "{size:?}");
@@ -975,11 +1400,11 @@ mod tests {
             }
             // Black-and-white pages stay the small one-bit pictures.
             if size != PdfSize::Lossless {
-                assert!(matches!(encode_page(&bw, 150., &o).unwrap().enc, Encoded::Bilevel { .. }), "{size:?}");
+                assert!(matches!(encode_page(&bw, 150., false, &o).unwrap().enc, Encoded::Bilevel(_)), "{size:?}");
             }
         }
-        let e = encode_page(&page, 150., &PdfOptions::default()).unwrap();
-        assert!(matches!(e.enc, Encoded::Jpeg { .. } | Encoded::Bilevel { .. }));
+        let e = encode_page(&page, 150., false, &PdfOptions::default()).unwrap();
+        assert!(matches!(e.enc, Encoded::Jpeg { .. } | Encoded::Bilevel(_)));
     }
 
     fn word(text: &str, x0: f32, y0: f32) -> Word {

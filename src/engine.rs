@@ -81,6 +81,8 @@ struct Page {
     dpi: f32,
     /// The resolution was told by the file and not guessed.
     measured: bool,
+    /// The original has only black and white.
+    ink: bool,
     /// Size of the sheet in inches where it is not that of the picture: half of a double page.
     sheet: Option<(f32, f32)>,
     /// Its own text, if the page was made on a computer.
@@ -428,6 +430,7 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
                 img: imageops::crop_imm(&page.img, x, 0, width, h).to_image(),
                 dpi: page.dpi,
                 measured: page.measured,
+                ink: page.ink,
                 sheet: Some((w as f32 / 2. / page.dpi, h as f32 / page.dpi)),
                 text: None,
                 label: format!("{}{side}", page.label),
@@ -946,16 +949,18 @@ impl<'a> Reader<'a> {
             let n = pdf.len() as f32;
             pdf.each_page(DPI, |i, img, dpi| {
                 self.done = from + share * i as f32 / n;
-                self.page(img, dpi, true, pdf.text(i).map(str::to_string))
+                let ink = pdf.ink(i) && img.pixels().all(|p| p.0[0].abs_diff(p.0[1]) < 4 && p.0[1].abs_diff(p.0[2]) < 4);
+                self.page(img, dpi, true, ink, pdf.text(i).map(str::to_string))
             })?;
             return Ok(());
         }
         each_picture(&f.path, |mut img, mut dpi, measured| {
+            let ink = img.pixels().all(|p| matches!(p.0, [0, 0, 0] | [255, 255, 255]));
             if dpi > DPI * 1.15 {
                 img = scaled(&img, DPI / dpi, imageops::FilterType::Triangle);
                 dpi = DPI;
             }
-            self.page(img, dpi, measured, None)
+            self.page(img, dpi, measured, ink, None)
         })
     }
 
@@ -964,7 +969,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A page as loaded. False: no more pages, please.
-    fn page(&mut self, img: RgbImage, dpi: f32, measured: bool, text: Option<String>) -> bool {
+    fn page(&mut self, img: RgbImage, dpi: f32, measured: bool, ink: bool, text: Option<String>) -> bool {
         if self.stopped() {
             return false;
         }
@@ -973,7 +978,7 @@ impl<'a> Reader<'a> {
         if self.preview {
             self.before = thumbnail(&img);
         }
-        let page = Page { img, dpi, measured, sheet: None, text, label: self.loaded.to_string(), notes: vec![] };
+        let page = Page { img, dpi, measured, ink, sheet: None, text, label: self.loaded.to_string(), notes: vec![] };
         let pages = if page.text.is_some() {
             vec![page]
         } else {
@@ -1158,7 +1163,7 @@ impl<'a> Reader<'a> {
     fn keep(&mut self, pg: Page, ocr: Option<PageText>) {
         for (pages, o) in self.pictures.iter_mut().zip(self.outputs) {
             let Some(Ok(list)) = pages else { continue };
-            match pdfout::encode_page(&pg.img, pg.dpi, &o.pdf) {
+            match pdfout::encode_page(&pg.img, pg.dpi, pg.ink, &o.pdf) {
                 Ok(e) => list.push(e),
                 Err(e) => *pages = Some(Err(e)),
             }
@@ -1181,7 +1186,7 @@ impl<'a> Reader<'a> {
             .collect();
         let pdf = self.outputs.iter().find(|o| o.is_pdf());
         let bytes = pdf.filter(|_| pg.text.is_none()).and_then(|o| {
-            let encoded = pdfout::encode_page(&pg.img, pg.dpi, &o.pdf).ok()?;
+            let encoded = pdfout::encode_page(&pg.img, pg.dpi, pg.ink, &o.pdf).ok()?;
             pdfout::pdf(&[(encoded, found.as_ref())], &PdfOptions { password: String::new(), ..o.pdf.clone() }).ok().map(|b| b.len())
         });
         let after = if pdf.is_some_and(|o| o.pdf.grayscale) {
@@ -1357,7 +1362,7 @@ mod tests {
     }
 
     fn scan(img: RgbImage, dpi: f32) -> Page {
-        Page { img, dpi, measured: true, sheet: None, text: None, label: "1".into(), notes: vec![] }
+        Page { img, dpi, measured: true, ink: false, sheet: None, text: None, label: "1".into(), notes: vec![] }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "ocr-hotfolder"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 rust-version = "1.93"
 license = "MIT"
@@ -30,6 +30,8 @@ rxing = { version = "0.9", default-features = false, features = ["decoders", "mu
 hayro = "0.9"
 pdf-writer = "0.15"
 lopdf = "0.48"
+# Fax compression of black-and-white pages (already used by tiff).
+fax = "0.2"
 tiff = { version = "0.11", features = ["lzw", "deflate"] }
 indexmap = { version = "2", features = ["serde"] }
 # Already used by rten for its thread pool; lines of a page are read in that pool.

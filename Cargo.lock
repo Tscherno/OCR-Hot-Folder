@@ -1317,11 +1317,12 @@ dependencies = [
 
 [[package]]
 name = "ocr-hotfolder"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "fax",
  "futures-util",
  "getrandom 0.4.3",
  "hayro",

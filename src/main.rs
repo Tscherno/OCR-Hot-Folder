@@ -12,6 +12,7 @@ mod engine;
 mod export;
 mod i18n;
 mod journal;
+mod jpeg;
 mod layout;
 mod load;
 mod login;

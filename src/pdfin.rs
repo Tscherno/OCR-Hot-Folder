@@ -29,6 +29,8 @@ pub struct PdfFile {
     pdf: hayro::hayro_syntax::Pdf,
     /// Empty if the text of the file is not wanted.
     own: Vec<Own>,
+    /// Pages scanned in black and white (see `ink`).
+    ink: Vec<bool>,
 }
 
 impl PdfFile {
@@ -39,17 +41,24 @@ impl PdfFile {
         if !data[data.len().saturating_sub(4096)..].windows(5).any(|w| w == b"%%EOF") {
             return Err(tr!("the PDF is incomplete, its end is missing", "das PDF ist unvollständig, das Ende fehlt"));
         }
-        let own = if want_text { Document::load_mem(&data).map(|d| own_texts(&d)).unwrap_or_default() } else { vec![] };
+        let (own, ink) = Document::load_mem(&data)
+            .map(|d| (if want_text { own_texts(&d) } else { vec![] }, d.get_pages().values().map(|id| is_ink(&d, *id)).collect()))
+            .unwrap_or_default();
         let pdf = hayro::hayro_syntax::Pdf::new(data)
             .map_err(|e| match e {
                 LoadPdfError::Decryption(_) => tr!("the PDF is protected by a password", "das PDF ist mit einem Kennwort geschützt"),
                 LoadPdfError::Invalid => tr!("the PDF is damaged", "das PDF ist beschädigt"),
             })?;
-        Ok(PdfFile { pdf, own })
+        Ok(PdfFile { pdf, own, ink })
     }
 
     pub fn len(&self) -> usize {
         self.pdf.pages().len()
+    }
+
+    /// Whether a page is a scan stored in nothing but black and white. In doubt it is not.
+    pub fn ink(&self, page: usize) -> bool {
+        self.ink.len() == self.len() && self.ink[page]
     }
 
     /// The text of a page that was made on a computer.
@@ -135,13 +144,36 @@ fn own_texts(doc: &Document) -> Vec<Own> {
 /// A page that mostly consists of pictures, or whose text is invisible (the layer a
 /// recognition program puts over a scan).
 fn is_scan(doc: &Document, page: ObjectId) -> bool {
-    let mut look = Look { doc, pictures: 0.0, visible: 0, hidden: 0 };
+    let look = look_at(doc, page);
+    look.pictures > 0.5 * page_area(doc, page) || look.hidden > look.visible
+}
+
+/// A scan of one bit per pixel, without anything on it that has shades.
+fn is_ink(doc: &Document, page: ObjectId) -> bool {
+    let look = look_at(doc, page);
+    !look.shades && look.pictures > 0.5 * page_area(doc, page) && !has_notes(doc, page)
+}
+
+/// Stamps, signatures and the like that are drawn over the page, in whatever shade.
+fn has_notes(doc: &Document, page: ObjectId) -> bool {
+    let Ok(page) = doc.get_dictionary(page) else { return true };
+    if !page.has(b"Annots") {
+        return false;
+    }
+    // Links and other notes without a picture of their own are not drawn.
+    !page.get_deref(b"Annots", doc).and_then(|a| a.as_array()).is_ok_and(|notes| {
+        notes.iter().all(|n| doc.dereference(n).ok().and_then(|(_, n)| n.as_dict().ok()).is_some_and(|n| !n.has(b"AP")))
+    })
+}
+
+fn look_at(doc: &Document, page: ObjectId) -> Look<'_> {
+    let mut look = Look { doc, pictures: 0.0, visible: 0, hidden: 0, shades: false };
     let resources = match doc.get_page_resources(page) {
         Ok((own, ids)) => own.into_iter().chain(ids.iter().filter_map(|id| doc.get_dictionary(*id).ok())).collect(),
         Err(_) => vec![],
     };
     look.content(&doc.get_page_content(page), &resources, State::default(), 0);
-    look.pictures > 0.5 * page_area(doc, page) || look.hidden > look.visible
+    look
 }
 
 fn page_area(doc: &Document, page: ObjectId) -> f32 {
@@ -200,6 +232,8 @@ struct Look<'a> {
     pictures: f32,
     visible: usize,
     hidden: usize,
+    /// Something is or may be neither black nor white. Colours show in the picture itself.
+    shades: bool,
 }
 
 impl<'a> Look<'a> {
@@ -220,7 +254,20 @@ impl<'a> Look<'a> {
                     let n: usize = op.operands.iter().map(text_length).sum();
                     *(if state.hidden { &mut self.hidden } else { &mut self.visible }) += n;
                 }
-                "BI" => self.pictures += state.unit_area(),
+                "BI" => {
+                    self.pictures += state.unit_area();
+                    self.shades = true;
+                }
+                "sh" => self.shades = true,
+                "gs" => {
+                    let set = op.operands.first().and_then(|o| o.as_name().ok()).and_then(|name| {
+                        resources.iter().find_map(|r| r.get_deref(b"ExtGState", self.doc).ok()?.as_dict().ok()?.get_deref(name, self.doc).ok()?.as_dict().ok())
+                    });
+                    self.shades |= set.is_none_or(|s| see_through(self.doc, s));
+                }
+                "g" | "rg" | "k" | "sc" | "scn" | "G" | "RG" | "K" | "SC" | "SCN" => {
+                    self.shades |= !op.operands.iter().all(|o| o.as_float().is_ok_and(|v| v == 0.0 || v == 1.0));
+                }
                 "Do" => {
                     let object = op.operands.first().and_then(|o| o.as_name().ok()).and_then(|name| {
                         resources.iter().find_map(|r| {
@@ -229,7 +276,10 @@ impl<'a> Look<'a> {
                     });
                     let Some(stream) = object else { continue };
                     match stream.dict.get(b"Subtype").and_then(|s| s.as_name()) {
-                        Ok(b"Image") => self.pictures += state.unit_area(),
+                        Ok(b"Image") => {
+                            self.pictures += state.unit_area();
+                            self.shades |= !one_bit(self.doc, &stream.dict);
+                        }
                         Ok(b"Form") if depth < 6 => {
                             let mut inner = state;
                             if let Some(m) = stream.dict.get_deref(b"Matrix", self.doc).ok().and_then(numbers) {
@@ -247,6 +297,44 @@ impl<'a> Look<'a> {
             }
         }
     }
+}
+
+/// Whether a graphics state makes black print grey.
+fn see_through(doc: &Document, state: &Dictionary) -> bool {
+    let is = |key: &[u8], fine: &dyn Fn(&Object) -> bool| state.get_deref(key, doc).map_or(!state.has(key), fine);
+    let solid = |o: &Object| o.as_float().is_ok_and(|v| v == 1.0);
+    let named = |o: &Object| matches!(o.as_name(), Ok(b"None" | b"Normal" | b"Compatible"));
+    !(is(b"ca", &solid) && is(b"CA", &solid) && is(b"SMask", &named) && is(b"BM", &named))
+}
+
+/// A picture of black and white, or a mask through which the colour of the page is painted.
+fn one_bit(doc: &Document, picture: &Dictionary) -> bool {
+    // A plain mask only cuts holes.
+    if picture.has(b"SMask") {
+        return false;
+    }
+    if picture.get_deref(b"ImageMask", doc).is_ok_and(|m| matches!(m.as_bool(), Ok(true))) {
+        return true;
+    }
+    let gray = |o: &Object| matches!(o.as_name(), Ok(b"DeviceGray" | b"G"));
+    let space = picture.get_deref(b"ColorSpace", doc);
+    picture.get_deref(b"BitsPerComponent", doc).ok().and_then(|b| b.as_i64().ok()) == Some(1)
+        && space.is_ok_and(|s| {
+            gray(s) || s.as_array().is_ok_and(|a| {
+                let part = |i: usize| a.get(i).and_then(|o| doc.dereference(o).ok()).map(|(_, o)| o);
+                match part(0).and_then(|o| o.as_name().ok()) {
+                    Some(b"CalGray") => true,
+                    Some(b"ICCBased") => part(1).and_then(|o| o.as_stream().ok()).and_then(|s| s.dict.get_deref(b"N", doc).ok()).and_then(|n| n.as_i64().ok()) == Some(1),
+                    // Two colours, which have to be black and white.
+                    Some(b"Indexed") => match part(3) {
+                        Some(Object::String(t, _)) => t.iter().all(|v| matches!(v, 0 | 255)),
+                        Some(Object::Stream(t)) => t.decompressed_content().unwrap_or_else(|_| t.content.clone()).iter().all(|v| matches!(v, 0 | 255)),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            })
+        })
 }
 
 fn text_length(o: &Object) -> usize {
@@ -305,6 +393,66 @@ pub mod tests {
         let f = PdfFile::open(&p, true).unwrap();
         let _ = std::fs::remove_file(p);
         f
+    }
+
+    /// A scan of one bit per pixel, with `more` in the page and `space` for its colours.
+    fn one_bit_scan(more: &str, space: Object, bits: i64) -> bool {
+        let mut doc = Document::load_mem(&sample_pdf(1000.0, true)).unwrap();
+        for o in doc.objects.values_mut() {
+            let Object::Stream(s) = o else { continue };
+            if s.dict.has(b"BitsPerComponent") {
+                s.dict.set("BitsPerComponent", bits);
+                s.dict.set("ColorSpace", space.clone());
+                s.set_content(vec![0; 3]);
+            } else {
+                let mut c = more.as_bytes().to_vec();
+                c.extend(&s.content);
+                s.set_content(c);
+            }
+        }
+        let mut data = Vec::new();
+        doc.save_to(&mut data).unwrap();
+        open(&format!("ink{}-{bits}", more.len()), &data).ink(0)
+    }
+
+    #[test]
+    fn only_scans_in_black_and_white_count_as_ink() {
+        let gray = || Object::from("DeviceGray");
+        let palette = |c: &[u8]| Object::Array(vec!["Indexed".into(), "DeviceRGB".into(), 1.into(), Object::string_literal(c)]);
+        assert!(one_bit_scan("", gray(), 1));
+        assert!(one_bit_scan("0 g 1 1 1 rg ", palette(&[255, 255, 255, 0, 0, 0]), 1));
+        assert!(!one_bit_scan("", gray(), 8), "shades of grey");
+        assert!(!one_bit_scan("", palette(&[255, 255, 255, 0, 0, 90]), 1), "blue print");
+        assert!(!one_bit_scan("0.5 g 0 0 90 90 re f ", gray(), 1), "a grey box on it");
+        assert!(!one_bit_scan("/Gone gs ", gray(), 1), "not known");
+        let doc = Document::new();
+        let state = |key: &str, v: Object| {
+            let mut d = Dictionary::new();
+            d.set("TK", false);
+            d.set(key, v);
+            see_through(&doc, &d)
+        };
+        assert!(!state("ca", 1.into()) && !state("BM", "Normal".into()) && !state("SMask", "None".into()));
+        assert!(state("ca", Object::Real(0.5)) && state("BM", "Multiply".into()) && state("SMask", Dictionary::new().into()));
+        for (key, ink) in [("AP", false), ("A", true)] {
+            let mut doc = Document::load_mem(&sample_pdf(1000.0, true)).unwrap();
+            for o in doc.objects.values_mut() {
+                if let Object::Stream(s) = o {
+                    if s.dict.has(b"BitsPerComponent") {
+                        s.dict.set("BitsPerComponent", 1);
+                        s.dict.set("ColorSpace", "DeviceGray");
+                    }
+                }
+            }
+            let mut note = Dictionary::new();
+            note.set(key, Dictionary::new());
+            let note = doc.add_object(note);
+            let page = doc.get_pages()[&1];
+            assert!(is_ink(&doc, page));
+            doc.get_dictionary_mut(page).unwrap().set("Annots", vec![note.into()]);
+            assert_eq!(is_ink(&doc, page), ink, "{key}");
+        }
+        assert!(!open("ink-logo", &sample_pdf(120.0, false)).ink(0));
     }
 
     #[test]
