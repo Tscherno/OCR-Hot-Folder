@@ -232,6 +232,13 @@ pub fn shaded(img: &RgbImage) -> bool {
     shade * 10 >= dark.max(1) * 7
 }
 
+/// Share of the picture that can be paper: bright and with hardly any colour.
+pub fn paper_share(img: &RgbImage) -> f32 {
+    let small = imageops::thumbnail(img, 100, 100);
+    let paper = |p: &&Rgb<u8>| p[0] as u32 + 2 * p[1] as u32 + p[2] as u32 >= 4 * 130 && p.0.iter().max().unwrap() - p.0.iter().min().unwrap() < 40;
+    small.pixels().filter(paper).count() as f32 / small.pixels().len() as f32
+}
+
 /// Share of the page whose colour is stronger than `least`. Coloured paper has up to 120.
 pub fn colour_share(img: &RgbImage, least: u8) -> f32 {
     let small = imageops::thumbnail(img, 100, 100);
@@ -256,6 +263,64 @@ pub fn photo(img: &RgbImage) -> bool {
         }
     }
     colored * 3 > n || (light * 4 < n && mid * 2 > n)
+}
+
+/// A bright photograph, as of a room: large parts are dark, and the ground changes all of a
+/// sudden from place to place. On a page in the shade it glides, at most 4 of 100 places differ
+/// from the next one; in photographs 14 and more.
+pub fn patchy(img: &RgbImage) -> bool {
+    let (dark, restless) = ground(img);
+    dark > 0.5 && restless
+}
+
+/// The share of a picture whose ground is dark, and whether the ground changes all of a sudden
+/// all over the place with no margin of paper round it.
+pub fn ground(img: &RgbImage) -> (f32, bool) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let tile = (w.min(h) / 40).max(4);
+    let (nx, ny) = (w / tile, h / tile);
+    if nx < 8 || ny < 8 {
+        return (0., false);
+    }
+    let raw = img.as_raw();
+    let step = (tile / 12).max(1);
+    // The brightness that a tenth of the place exceeds: its ground, even under writing.
+    let ground: Vec<i32> = (0..nx * ny)
+        .map(|k| {
+            let mut hist = [0usize; 256];
+            let mut n = 0;
+            for y in (k / nx * tile..(k / nx + 1) * tile).step_by(step) {
+                for x in (k % nx * tile..(k % nx + 1) * tile).step_by(step) {
+                    let p = &raw[(y * w + x) * 3..][..3];
+                    hist[(p[0] as usize + 2 * p[1] as usize + p[2] as usize) / 4] += 1;
+                    n += 1;
+                }
+            }
+            let mut above = 0;
+            (0..256)
+                .rev()
+                .find(|v| {
+                    above += hist[*v];
+                    above * 10 >= n
+                })
+                .unwrap_or(255) as i32
+        })
+        .collect();
+    let mut sorted = ground.clone();
+    sorted.sort_unstable();
+    let paper = sorted[sorted.len() * 3 / 4];
+    let dark = ground.iter().filter(|g| **g < paper - 40).count();
+    let (mut pairs, mut steps) = (0, 0);
+    for k in 0..nx * ny {
+        for next in [(k % nx + 1 < nx).then_some(k + 1), (k + nx < nx * ny).then_some(k + nx)].into_iter().flatten() {
+            pairs += 1;
+            steps += (ground[k].abs_diff(ground[next]) > 12) as usize;
+        }
+    }
+    // A page with photographs on it has a margin all round.
+    let rim = |k: &usize| (1..nx - 1).contains(&(k % nx)) && (1..ny - 1).contains(&(k / nx)) && ([1, nx - 2].contains(&(k % nx)) || [1, ny - 2].contains(&(k / nx)));
+    let (all, margin) = (0..nx * ny).filter(rim).fold((0, 0), |n, k| (n.0 + 1, n.1 + (ground[k].abs_diff(paper) <= 12) as usize));
+    (dark as f32 / ground.len() as f32, steps * 10 > pairs && margin * 20 < all * 17)
 }
 
 /// Estimate paper from the upper quantile per tile, interpolate between tile
@@ -283,6 +348,8 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
     let mut flat = vec![false; nx * ny];
     // Lighter than the ground of the tile: white print.
     let mut top = vec![255f32; nx * ny];
+    // Dense writing: ink, and the paper is lighter than what the place seems to be.
+    let mut written = vec![false; nx * ny];
     let mut global = [0usize; 256];
     for j in 0..ny {
         for i in 0..nx {
@@ -311,6 +378,13 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
                 above += hist[v];
                 above * 100 >= n * 3
             }).unwrap_or(255) as f32;
+            let mut below = 0;
+            let ink = (0..256).find(|&v| {
+                below += hist[v];
+                below * 10 >= n
+            });
+            let ground = bg[j * nx + i];
+            written[j * nx + i] = top[j * nx + i] - ground >= 12. && ground - ink.unwrap_or(0) as f32 >= 40.;
         }
     }
     let mut n = 0;
@@ -351,7 +425,7 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
             }
         }
     }
-    keep_grainy_fields(&bg, &mut field, nx, ny);
+    keep_grainy_fields(&bg, &written, &mut field, nx, ny);
     let mut shadow = if cut_out { deep_shadow(&bg, &top, nx, ny) } else { vec![false; bg.len()] };
     if shadow.contains(&true) && coloured_light(img, gray, &bg, &shadow, tile, nx) {
         shadow.fill(false);
@@ -359,6 +433,10 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
     // The tone changes so slowly that a part of it can pass for an even field.
     field.iter_mut().zip(&shadow).for_each(|(f, s)| *f &= !s);
     bridge_dark_spots(&mut bg, &mut shadow, nx, ny);
+    // Paper that is white already has nothing to be evened out where the tone does not change.
+    let white_paper = bg.iter().filter(|v| **v >= 254.).count() * 2 > bg.len();
+    let print = if white_paper { even_print(gray, w, h, dpi, false) } else { Vec::new() };
+    let photographs = photographs(img, dpi);
     let noise = ocr::noise_level(img);
     let gain = if (90..213).contains(&black) { (208. / (255 - black) as f32).clamp(1., 2.8) } else { 1. };
     let axis = |x: usize, end: usize| {
@@ -369,7 +447,15 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
     for (y, row) in img.rows_mut().enumerate() {
         let (a, b, f) = axis(y, ny);
         for (x, p) in row.enumerate() {
-            if field[(y / tile) * nx + x / tile] {
+            if field[(y / tile) * nx + x / tile] || photographs.iter().any(|b| (b[0]..b[2]).contains(&x) && (b[1]..b[3]).contains(&y)) {
+                continue;
+            }
+            if let Some(tone) = print.get(y * w + x).filter(|t| **t > 0) {
+                // Faded writing on it gets as dark as the writing beside it.
+                let delta = *tone as f32 - gray[y * w + x] as f32;
+                if gain > 1. && delta > 25. && p.0.iter().max().unwrap() - p.0.iter().min().unwrap() <= 24 {
+                    p.0.iter_mut().for_each(|c| *c = (*c as f32 - delta * (gain - 1.)).round().max(0.) as u8);
+                }
                 continue;
             }
             let (l, r, s) = xs[x];
@@ -403,11 +489,266 @@ fn even_out(img: &mut RgbImage, dpi: f32, cut_out: bool) -> (u8, u8) {
     (black as u8, (gain * 10.).round() as u8)
 }
 
+/// Photographs on a page of white paper, as left, top, right and bottom: rectangles with paper all
+/// around that are full of dark places of many tones. A small sheet of grey paper has one tone.
+pub fn photographs(img: &RgbImage, dpi: f32) -> Vec<[usize; 4]> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let tile = ((dpi * 0.12).round() as usize).max(8);
+    let (nx, ny) = (w / tile, h / tile);
+    let least = (20. * dpi / 25.4 / tile as f32) as usize;
+    if nx <= least || ny <= least {
+        return Vec::new();
+    }
+    let g = imageops::grayscale(img);
+    let gray = g.as_raw();
+    // The tone in the middle of all tones of a tile, and its ground, which writing does not change.
+    let (tone, ground): (Vec<i32>, Vec<i32>) = (0..nx * ny)
+        .map(|i| {
+            let mut v: Vec<u8> = (0..tile).step_by(2).flat_map(|y| gray[(i / nx * tile + y) * w + i % nx * tile..][..tile].iter().step_by(2).copied()).collect();
+            v.sort_unstable();
+            (v[v.len() / 2] as i32, v[(v.len() - 1) * 87 / 100] as i32)
+        })
+        .unzip();
+    let mut sorted = tone.clone();
+    sorted.sort_unstable();
+    let paper = sorted[sorted.len() * 3 / 4];
+    if paper < 240 {
+        return Vec::new();
+    }
+    let mut open: Vec<bool> = tone.iter().map(|t| *t < paper - 20).collect();
+    let mut found = Vec::new();
+    for start in 0..tone.len() {
+        if !std::mem::take(&mut open[start]) {
+            continue;
+        }
+        let mut part = vec![start];
+        let (mut px, mut py, mut k) = ((nx, 0), (ny, 0), 0);
+        while k < part.len() {
+            let i = part[k];
+            k += 1;
+            let (x, y) = (i % nx, i / nx);
+            (px, py) = ((px.0.min(x), px.1.max(x)), (py.0.min(y), py.1.max(y)));
+            for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < nx, i + 1), (y > 0, i.wrapping_sub(nx)), (y + 1 < ny, i + nx)] {
+                if ok && std::mem::take(&mut open[j]) {
+                    part.push(j);
+                }
+            }
+        }
+        let (wide, high) = (px.1 - px.0 + 1, py.1 - py.0 + 1);
+        let inside = px.0 > 0 && py.0 > 0 && px.1 + 1 < nx && py.1 + 1 < ny;
+        if !inside || wide.min(high) < least || wide * high * 10 > nx * ny * 6 || part.len() * 10 < wide * high * 9 {
+            continue;
+        }
+        let clear = |side: Vec<usize>| side.iter().filter(|i| tone[**i] >= paper - 10).count() * 20 >= side.len() * 17;
+        let (row, column) = (|y: usize| (px.0..=px.1).map(|x| y * nx + x).collect(), |x: usize| (py.0..=py.1).map(|y| y * nx + x).collect());
+        if !(clear(row(py.0 - 1)) && clear(row(py.1 + 1)) && clear(column(px.0 - 1)) && clear(column(px.1 + 1))) {
+            continue;
+        }
+        // A receipt or a note on grey paper is as dark, but its ground has about one tone, crumpled or not.
+        let mut tones: Vec<i32> = part.iter().map(|i| ground[*i]).collect();
+        tones.sort_unstable();
+        let span = tones[(tones.len() - 1) * 9 / 10] - tones[(tones.len() - 1) / 10];
+        let dark = tones.partition_point(|t| *t < paper - 60);
+        let next = part.iter().flat_map(|&i| [(i % nx < px.1, i, i + 1), (i / nx < py.1, i, i + nx)]).filter(|n| n.0);
+        let (pairs, steps) = next.fold((0, 0), |n, (_, i, j)| (n.0 + 1, n.1 + (ground[i].abs_diff(ground[j]) > 12) as usize));
+        if dark * 5 < part.len() * 2 || steps * 100 < pairs * 5 || span < 90 {
+            continue;
+        }
+        // The rim lies somewhere in the last tile or in the next one.
+        let ink = |x: usize, y: usize| (gray[y * w + x] as i32) < paper - 20;
+        let (x0, x1, y0, y1) = (px.0 * tile, (px.1 + 1) * tile, py.0 * tile, (py.1 + 1) * tile);
+        let down = |x: usize| (y0..y1).filter(|y| ink(x, *y)).count() * 2 > y1 - y0;
+        let along = |y: usize| (x0..x1).filter(|x| ink(*x, y)).count() * 2 > x1 - x0;
+        found.push([
+            (x0 - tile..x0 + tile).find(|x| down(*x)).unwrap_or(x0),
+            (y0 - tile..y0 + tile).find(|y| along(*y)).unwrap_or(y0),
+            (x1 - tile..x1 + tile).rev().find(|x| down(*x)).map_or(x1, |x| x + 1),
+            (y1 - tile..y1 + tile).rev().find(|y| along(*y)).map_or(y1, |y| y + 1),
+        ]);
+    }
+    found
+}
+
+/// Where a levelled page on white paper has pale print, with its tone, otherwise 0; empty if there is none
+/// or the paper is not white.
+pub fn pale_print(img: &RgbImage, dpi: f32) -> Vec<u8> {
+    let g = imageops::grayscale(img);
+    if g.as_raw().iter().filter(|v| **v >= 254).count() * 5 < g.as_raw().len() * 2 {
+        return Vec::new();
+    }
+    even_print(g.as_raw(), g.width() as usize, g.height() as usize, dpi, true)
+}
+
+/// Pale print on white paper, as the picture behind a letter: one tone to the pixel, with a sharp
+/// rim. A shadow gets brighter all the time and fades out. Marks the areas with their rim. Once the
+/// page is `levelled`, hardly anything else is left, and turning it has blurred the print a little.
+fn even_print(gray: &[u8], w: usize, h: usize, dpi: f32, levelled: bool) -> Vec<u8> {
+    let mm = dpi / 25.4;
+    let least = ((2.5 * mm).powi(2)) as usize;
+    let even = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        (150..=250).contains(&gray[i])
+            && (y.saturating_sub(1)..(y + 2).min(h)).all(|v| gray[v * w + x.saturating_sub(1)..v * w + (x + 2).min(w)].iter().all(|t| t.abs_diff(gray[i]) <= 3))
+    };
+    let mut open: Vec<bool> = (0..w * h).map(even).collect();
+    let mut piece = vec![0u32; w * h];
+    struct Piece {
+        tone: usize,
+        // Share of the pixels that differ by 1 at most.
+        same: f32,
+        size: usize,
+        x: (usize, usize),
+        y: (usize, usize),
+        // Beside it: paper, something dark on it, or a tone in between.
+        paper: usize,
+        dark: usize,
+        // Dark, but with white paper right behind: a line along the rim.
+        line: usize,
+        soft: usize,
+    }
+    // How far each tone goes along the left, right, upper and lower side.
+    let mut sides = [[0usize; 4]; 256];
+    let mut found: Vec<Piece> = Vec::new();
+    let mut part = Vec::new();
+    for start in 0..w * h {
+        if !std::mem::take(&mut open[start]) {
+            continue;
+        }
+        part.clear();
+        part.push(start);
+        let (mut px, mut py) = ((w, 0), (h, 0));
+        let mut k = 0;
+        while k < part.len() {
+            let i = part[k];
+            k += 1;
+            let (x, y) = (i % w, i / w);
+            (px, py) = ((px.0.min(x), px.1.max(x)), (py.0.min(y), py.1.max(y)));
+            for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
+                if ok && open[j] && gray[j].abs_diff(gray[i]) <= 2 {
+                    open[j] = false;
+                    part.push(j);
+                }
+            }
+        }
+        if part.len() * 20 < least {
+            continue;
+        }
+        let mut tones = [0usize; 256];
+        part.iter().for_each(|i| tones[gray[*i] as usize] += 1);
+        let tone = (0..256).max_by_key(|t| tones[*t]).unwrap();
+        let share = |d: usize| tones[tone - d..=(tone + d).min(255)].iter().sum::<usize>() as f32 / part.len() as f32;
+        if tone > 248 || share(2) < 0.9 {
+            continue;
+        }
+        found.push(Piece { tone, same: share(1), size: part.len(), x: px, y: py, paper: 0, dark: 0, line: 0, soft: 0 });
+        for &i in &part {
+            piece[i] = found.len() as u32;
+            let at = [i % w == 0, i % w + 1 == w, i < w, i + w >= w * h];
+            sides[tone].iter_mut().zip(at).for_each(|(n, at)| *n += at as usize);
+        }
+    }
+    // Past the blur of a rim.
+    let reach = (0.85 * mm).round().max(4.) as i64;
+    for (i, &n) in piece.iter().enumerate().filter(|(_, n)| **n > 0) {
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let at = |n: i64| {
+                let (x, y) = (x + n * dx, y + n * dy);
+                ((0..w as i64).contains(&x) && (0..h as i64).contains(&y)).then(|| (y * w as i64 + x) as usize)
+            };
+            let (Some(next), Some(far)) = (at(1), at(reach)) else { continue };
+            if piece[next] == n || piece[far] == n {
+                continue;
+            }
+            let f = &mut found[n as usize - 1];
+            match gray[far] as i32 - f.tone as i32 {
+                // A coarse grain jumps that far as well, but not up to white.
+                7.. if gray[far] >= 250 || piece[far] > 0 => f.paper += 1,
+                ..-25 => {
+                    f.dark += 1;
+                    f.line += at(2 * reach).is_some_and(|i| gray[i] >= 250) as usize;
+                }
+                // The same tone behind a speck, or a second pale colour.
+                -2..=2 => (),
+                _ if piece[far] > 0 => (),
+                _ => f.soft += 1,
+            }
+        }
+    }
+    // The lid of the scanner shows beside or below a smaller sheet, round its corner and through
+    // the holes for a binder.
+    let lid = |f: &Piece| {
+        let (wide, high) = (f.x.1 - f.x.0 + 1, f.y.1 - f.y.0 + 1);
+        let beside = (f.x.0 == 0 || f.x.1 + 1 == w) && high * 10 >= h * 6 && wide * 6 <= w;
+        // Print does not go along a whole side of the page without any writing on it.
+        let whole = |k: usize| sides[f.tone - 1..=f.tone + 1].iter().map(|s| s[k]).sum::<usize>() * 10 >= [h, h, w, w][k] * 8;
+        let (upright, across) = (whole(0) as usize + whole(1) as usize, whole(2) as usize + whole(3) as usize);
+        let at_side = (whole(0) && f.x.0 == 0) || (whole(1) && f.x.1 + 1 == w) || (whole(2) && f.y.0 == 0) || (whole(3) && f.y.1 + 1 == h);
+        let strip = upright + across == 1 && f.size * 10 >= wide * high * 9 && (if across == 1 { high * 2 <= h } else { wide * 2 <= w });
+        // The sheet casts a narrow shadow on the lid.
+        let round = at_side && (strip || upright + across >= 2) && f.tone >= 232 && (f.dark - f.line) * 10 <= f.paper + f.line;
+        // A sensor that needs cleaning leaves a very pale band from top to bottom.
+        let band = f.tone >= 243 && high * 100 >= h * 98 && (wide as f32) < 5. * mm;
+        let (short, long) = (wide.min(high) as f32, wide.max(high) as f32);
+        let disc = short * 1.15 >= long && (4. * mm..7. * mm).contains(&long) && (0.68..0.86).contains(&(f.size as f32 / (wide * high) as f32));
+        let near = [f.x.1, f.y.1, w - f.x.0, h - f.y.0].iter().any(|d| (*d as f32) < 20. * mm);
+        beside || round || band || disc && near
+    };
+    let sure = |f: &Piece| {
+        let clear = if f.same >= if levelled { 0.95 } else { 0.985 } { f.soft <= f.paper + f.dark } else { f.same >= 0.95 && f.soft * 4 <= f.paper + f.dark };
+        // The shadow of a sheet edge is only a narrow strip.
+        let thick = f.size as f32 >= 1.5 * mm * (f.x.1 - f.x.0).max(f.y.1 - f.y.0) as f32;
+        f.size >= least && clear && thick && !lid(f) && f.paper as f32 >= 1.2 * (f.size as f32).sqrt()
+    };
+    let print: Vec<&Piece> = found.iter().filter(|f| sure(f)).collect();
+    if print.is_empty() {
+        return Vec::new();
+    }
+    // Pieces of the same print, as between the lines of a text over it, are harder to tell.
+    let same_print = |f: &Piece| {
+        !lid(f) && print.iter().any(|g| {
+            let inside = g.x.0 <= f.x.0 && f.x.1 <= g.x.1 && g.y.0 <= f.y.0 && f.y.1 <= g.y.1;
+            g.tone.abs_diff(f.tone) <= 1 && (inside || f.size >= least && f.soft <= f.paper + f.dark)
+        })
+    };
+    let kept: Vec<bool> = found.iter().map(|f| sure(f) || same_print(f)).collect();
+    let reach = reach as usize;
+    let mut keep = vec![0u8; w * h];
+    for (i, &n) in piece.iter().enumerate().filter(|(_, n)| **n > 0 && kept[**n as usize - 1]) {
+        let (x, y) = (i % w, i / w);
+        let tone = found[n as usize - 1].tone as u8;
+        keep[i] = tone;
+        if x == 0 || x + 1 == w || y == 0 || y + 1 == h || [i - 1, i + 1, i - w, i + w].iter().any(|i| piece[*i] != n) {
+            for v in y.saturating_sub(reach)..(y + reach + 1).min(h) {
+                keep[v * w + x.saturating_sub(reach)..v * w + (x + reach + 1).min(w)].fill(tone);
+            }
+        }
+    }
+    // The letters of a text over the print, and what is between them.
+    let gap = (2. * mm) as usize;
+    for (lines, len, along, across) in [(h, w, 1, w), (w, h, w, 1)] {
+        for line in 0..lines {
+            let mut last = None;
+            for k in 0..len {
+                let tone = keep[line * across + k * along];
+                if tone > 0 {
+                    if let Some(from) = last.filter(|from| k - from > 1 && k - from <= gap) {
+                        (from + 1..k).for_each(|k| keep[line * across + k * along] = tone);
+                    }
+                    last = Some(k);
+                }
+            }
+        }
+    }
+    keep
+}
+
 /// Shaded fields that a scanner made grainy: about one tone, and nearly everywhere at their rim
 /// the tone changes all of a sudden. A shadow fades out on at least one side, and a small sheet
 /// of grey paper is larger than a field.
-fn keep_grainy_fields(bg: &[f32], field: &mut [bool], nx: usize, ny: usize) {
+fn keep_grainy_fields(bg: &[f32], written: &[bool], field: &mut [bool], nx: usize, ny: usize) {
     let mut seen = field.to_vec();
+    let mut inside = vec![false; bg.len()];
     for start in 0..bg.len() {
         if seen[start] || !(145. ..240.).contains(&bg[start]) {
             continue;
@@ -415,27 +756,38 @@ fn keep_grainy_fields(bg: &[f32], field: &mut [bool], nx: usize, ny: usize) {
         seen[start] = true;
         let mut part = vec![start];
         let (mut k, mut rim, mut sharp, mut lighter, mut at_edge) = (0, 0, 0, 0, false);
+        let around = |i: usize| {
+            let (x, y) = (i % nx, i / nx);
+            [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)].map(|(u, v)| (u < nx && v < ny).then(|| v * nx + u))
+        };
         while k < part.len() {
             let i = part[k];
-            let (x, y) = (i % nx, i / nx);
             k += 1;
-            for (u, v) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
-                if u >= nx || v >= ny {
+            for j in around(i).into_iter().flatten() {
+                if !seen[j] && (bg[j] - bg[i]).abs() <= 9. && (bg[j] - bg[start]).abs() <= 20. {
+                    seen[j] = true;
+                    part.push(j);
+                }
+            }
+        }
+        part.iter().for_each(|i| inside[*i] = true);
+        for &i in &part {
+            for next in around(i) {
+                let Some(j) = next else {
                     at_edge = true;
                     continue;
-                }
-                let j = v * nx + u;
-                if (bg[j] - bg[start]).abs() <= 9. {
-                    if !seen[j] {
-                        seen[j] = true;
-                        part.push(j);
-                    }
-                } else {
+                };
+                if !inside[j] && !field[j] {
                     rim += 1;
                     sharp += ((bg[j] - bg[i]).abs() > 18.) as usize;
                     lighter += (bg[j] - bg[i] > 18.) as usize;
                 }
             }
+        }
+        part.iter().for_each(|i| inside[*i] = false);
+        // A line of dense writing on grey paper is no field.
+        if part.iter().filter(|i| written[**i]).count() * 2 > part.len() {
+            continue;
         }
         let side = |of: fn(usize, usize) -> usize| {
             let v = || part.iter().map(|i| of(*i, nx));
@@ -450,6 +802,16 @@ fn keep_grainy_fields(bg: &[f32], field: &mut [bool], nx: usize, ny: usize) {
             part.iter().for_each(|i| field[*i] = true);
         }
     }
+    // A grain or a mark can put a single place off the tone. It would become a white square.
+    let single: Vec<usize> = (0..bg.len())
+        .filter(|&i| {
+            let (x, y) = (i % nx, i / nx);
+            let around = [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)];
+            let same = around.iter().filter(|(u, v)| *u < nx && *v < ny && field[v * nx + u] && (bg[v * nx + u] - bg[i]).abs() <= 25.).count();
+            !field[i] && bg[i] < 240. && same >= 3
+        })
+        .collect();
+    single.into_iter().for_each(|i| field[i] = true);
 }
 
 /// The darkest paper in a shadow that is still made white.
@@ -818,6 +1180,48 @@ pub fn round_zeros(t: &mut PageText) {
             next.is_some_and(char::is_ascii_digit) || matches!(before, Some('.' | ','))
         };
         w.text = c.iter().enumerate().map(|(i, v)| if *v == 'o' && zero(i) { '0' } else { *v }).collect();
+    }
+}
+
+/// "USt-ldNr.": a small L in front of a d is a capital i, where a number is meant.
+pub fn capital_i(t: &mut PageText) {
+    for l in &mut t.lines {
+        for k in 0..l.words.len() {
+            let c: Vec<char> = l.words[k].text.chars().collect();
+            // Paths, addresses and "I'ld".
+            if c.iter().any(|v| "/\\@_'’".contains(*v)) {
+                continue;
+            }
+            let number = |t: &[char]| {
+                let t = &t[t.iter().take(2).take_while(|v| ".-".contains(**v)).count()..];
+                t.starts_with(&['N']) || t.starts_with(&['n', 'r'])
+            };
+            let next: Vec<char> = l.words.get(k + 1).map(|w| w.text.chars().take(3).collect()).unwrap_or_default();
+            // A word of its own could be the end of one that was read in two: "Bi ld Nr. 5".
+            let tax = |w: &str| ["ust", "umsatzsteuer", "steuer", "vat", "tax"].contains(&w.to_lowercase().trim_matches(|c: char| !c.is_alphabetic()));
+            let before = k.checked_sub(1).map(|k| l.words[k].text.as_str());
+            let known = before.is_some_and(tax);
+            let torn = !known && before.is_some_and(|w| w.ends_with(char::is_alphabetic));
+            let wrong = |i: usize| {
+                if c[i] != 'l' || c.get(i + 1) != Some(&'d') || i > 0 && c[i - 1].is_alphanumeric() {
+                    return false;
+                }
+                let rest = &c[i + 2..];
+                let ends = rest.iter().all(|v| ".-:,;)".contains(*v));
+                // "Kunden-ld", but not "wou-ld".
+                let after_a_noun = i > 2 && c[i - 1] == '-' && c.iter().find(|v| v.is_alphabetic()).is_some_and(|v| v.is_uppercase());
+                if i > 0 && c[i - 1] == '-' {
+                    return number(rest) || ends && (rest.first() == Some(&':') || after_a_noun || number(&next));
+                }
+                // "ld. Nr." can be short for a running number.
+                let running = !known && rest.first() == Some(&'.') && rest.get(1) != Some(&'-');
+                let no = |t: &[char]| t.starts_with(&['N', 'r']) || t.starts_with(&['N', 'o']) || t.starts_with(&['N', 'u', 'm']);
+                !torn && !running && (number(rest) || ends && (rest.first() == Some(&':') || no(&next)))
+            };
+            if (0..c.len()).any(wrong) {
+                l.words[k].text = (0..c.len()).map(|i| if wrong(i) { 'I' } else { c[i] }).collect();
+            }
+        }
     }
 }
 
@@ -2392,6 +2796,232 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_grainy_field_gets_no_white_square() {
+        // At 150 dpi a place is 21 pixels wide; one of them is a little darker than the others.
+        let mut img = RgbImage::from_fn(1239, 1743, |x, y| {
+            let grain = ((x * 7919 + y * 104_729) % 11) as u8;
+            let field = (420..840).contains(&x) && (420..630).contains(&y);
+            let spot = (630..651).contains(&x) && (525..546).contains(&y);
+            Rgb([if spot { 194 + grain } else if field { 206 + grain } else { 255 }; 3])
+        });
+        level(&mut img, 150.);
+        for (x, y) in [(500, 500), (640, 535), (800, 600)] {
+            assert!(img.get_pixel(x, y)[0] < 222, "white at {x},{y}: {}", img.get_pixel(x, y)[0]);
+        }
+    }
+
+    #[test]
+    fn a_field_that_gets_darker_stays_and_dense_writing_is_none() {
+        let mut img = RgbImage::from_fn(1239, 1743, |x, y| {
+            let grain = ((x * 7919 + y * 104_729) % 9) as u8;
+            // From 225 on the left to 210 on the right.
+            let field = (420..1050).contains(&x) && (420..630).contains(&y);
+            Rgb([if field { 218 - ((x - 420) / 40) as u8 + grain } else { 255 }; 3])
+        });
+        level(&mut img, 150.);
+        for x in [430, 640, 850, 1040] {
+            assert!(img.get_pixel(x, 500)[0] < 232, "white at {x}: {}", img.get_pixel(x, 500)[0]);
+        }
+        // Letters close together on grey paper, one place high. What is between them is blurred.
+        let between = |x: u32, y: u32| (x + 3 * y) % 20;
+        let mut img = RgbImage::from_fn(1239, 1743, |x, y| {
+            let line = (210..840).contains(&x) && (1050..1071).contains(&y);
+            Rgb([if line && between(x, y) >= 5 { 90 } else if line && between(x, y) >= 2 { 205 } else { 227 }; 3])
+        });
+        level(&mut img, 150.);
+        let paper: Vec<u8> = (240..810).filter(|x| between(*x, 1060) < 2).map(|x| img.get_pixel(x, 1060)[0]).collect();
+        assert!(paper.iter().all(|v| *v > 240), "{paper:?}");
+    }
+
+    #[test]
+    fn a_bright_room_is_a_photograph_and_a_shaded_page_is_none() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 9) as u8;
+        // Cupboards, doors and a window in greys, a third of it nearly white.
+        let room = RgbImage::from_fn(1200, 800, |x, y| {
+            let tone = [250, 120, 165, 240, 90, 200, 135, 245, 175, 110, 235, 150][((x / 95) * 5 + (y / 80) * 7) as usize % 12];
+            Rgb([tone - grain(x, y); 3])
+        });
+        assert!(patchy(&room));
+        // Half of the page lies in the shade.
+        let page = RgbImage::from_fn(1200, 1700, |x, y| {
+            let ink = y % 45 < 16 && x % 17 < 4 && (100..1100).contains(&x);
+            let light = 235 - 110 * (x + y / 2).saturating_sub(500).min(700) / 700;
+            Rgb([if ink { 30 } else { light as u8 - grain(x, y) }; 3])
+        });
+        assert!(!patchy(&page));
+        // A report with four photographs, turned a little.
+        let page = RgbImage::from_fn(1200, 1700, |x, y| {
+            let (u, v) = (x + y / 40, y + 30 - x / 40);
+            let photo = (140..1100).contains(&u) && !(600..640).contains(&u) && (200..1500).contains(&v) && !(800..900).contains(&v);
+            let ink = (u % 17 < 4 && v % 45 < 16 && (810..890).contains(&v)) && (140..900).contains(&u);
+            let tone = [250, 120, 165, 90, 200, 135, 60, 175, 110, 235, 150][((u / 75) * 5 + (v / 70) * 7) as usize % 11];
+            Rgb([if photo { tone - grain(x, y) } else if ink { 30 } else { 253 }; 3])
+        });
+        assert!(!patchy(&page));
+    }
+
+    /// What shows of the lid round a smaller sheet gets white, also with a speck of dust on it, and
+    /// so do the holes for a binder and the pale band of a dirty sensor.
+    #[test]
+    fn the_light_lid_round_a_sheet_is_no_print() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) >> 3) as u8 % 2;
+        let text = |x: u32, y: u32| y % 40 < 14 && x % 13 < 4 && (150..900).contains(&x) && (100..1200).contains(&y);
+        let page = |lid: &dyn Fn(u32, u32) -> Option<u8>| {
+            RgbImage::from_fn(1240, 1754, |x, y| Rgb([if text(x, y) { 20 } else { lid(x, y).map_or(255, |t| t + grain(x, y)) }; 3]))
+        };
+        let dust = |x: u32, y: u32| (700..706).contains(&x) && (1700..1705).contains(&y);
+        let hole = |x: u32, y: u32| [640i64, 1112].iter().any(|v| (x as i64 - 65).pow(2) + (y as i64 - v).pow(2) < 18 * 18);
+        for (name, pic, at) in [
+            ("corner", page(&|x, y| (x >= 1040 || y >= 1476).then_some(242)), vec![(1140, 700), (300, 1600), (1200, 1740)]),
+            ("three sides", page(&|x, y| (x < 140 || x >= 1070 || y >= 1476).then_some(243)), vec![(80, 700), (1150, 700), (600, 1600)]),
+            ("all round", page(&|x, y| (!(130..1110).contains(&x) || !(60..1600).contains(&y)).then_some(238)), vec![(60, 700), (1200, 700), (600, 30), (600, 1700)]),
+            ("with a shadow line", page(&|x, y| ((130..1110).contains(&x) && (60..1600).contains(&y)).then_some(255).or(Some(if (126..1114).contains(&x) && (56..1604).contains(&y) { 210 } else { 238 })).filter(|t| *t < 255)), vec![(60, 700), (1200, 700), (600, 30), (600, 1700)]),
+            ("above, below and right", page(&|x, y| (x >= 1040 || !(60..1500).contains(&y)).then_some(242)), vec![(1140, 700), (600, 30), (300, 1600)]),
+            ("above and below", page(&|_, y| (!(60..1500).contains(&y)).then_some(242)), vec![(600, 30), (300, 1600)]),
+            ("below", page(&|_, y| (y >= 1300).then_some(242)), vec![(300, 1600), (1200, 1740)]),
+            ("dust", page(&|x, y| if dust(x, y) { Some(40) } else { (y >= 1606).then_some(243) }), vec![(300, 1650), (1200, 1740)]),
+            ("darker", page(&|_, y| (y >= 1606).then_some(235)), vec![(300, 1650), (1200, 1740)]),
+            ("holes", page(&|x, y| hole(x, y).then_some(238)), vec![(65, 640), (65, 1112)]),
+            ("band", page(&|x, _| (1093..1120).contains(&x).then_some(246)), vec![(1102, 300), (1102, 1500)]),
+        ] {
+            let mut pic = pic;
+            level(&mut pic, 150.);
+            let kept = pale_print(&pic, 150.);
+            for (x, y) in at {
+                assert!(kept.is_empty() || kept[(y * 1240 + x) as usize] == 0, "{name} {x},{y}");
+                assert!(name == "holes" || pic.get_pixel(x, y)[0] > 250, "{name} {x},{y}: {:?}", pic.get_pixel(x, y));
+            }
+        }
+        // A pale foot with writing on it is printed.
+        let mut foot = page(&|x, y| if y < 1500 { None } else if y % 40 < 14 && x % 13 < 4 { Some(20) } else { Some(238) });
+        level(&mut foot, 150.);
+        assert!(foot.get_pixel(605, 1740)[0] < 242, "{:?}", foot.get_pixel(605, 1740));
+    }
+
+    #[test]
+    fn an_l_before_a_d_is_a_capital_i() {
+        for (read, want) in [
+            ("USt-ldNr.", "USt-IdNr."),
+            ("USt.-ld.-Nr.", "USt.-Id.-Nr."),
+            ("ld:", "Id:"),
+            ("ld", "ld"),
+            ("ld Nr.", "Id Nr."),
+            ("USt ld. Nr.", "USt Id. Nr."),
+            ("USt-ld Nr.", "USt-Id Nr."),
+            ("ld. Nr.", "ld. Nr."),
+            ("ld.Nr.", "ld.Nr."),
+            ("Bi ld Nr. 5", "Bi ld Nr. 5"),
+            ("Fe ld: Name", "Fe ld: Name"),
+            ("Go ld Nugget", "Go ld Nugget"),
+            ("(ld.-Nr.", "(Id.-Nr."),
+            ("Kunden-ld", "Kunden-Id"),
+            ("wou-ld", "wou-ld"),
+            ("I'ld", "I'ld"),
+            ("/usr/bin/ld:", "/usr/bin/ld:"),
+            ("ld-linux.so", "ld-linux.so"),
+            ("linker.ld", "linker.ld"),
+            ("Geld", "Geld"),
+            ("Geld-ldee", "Geld-ldee"),
+            ("Bild.", "Bild."),
+            ("ld.so", "ld.so"),
+            ("2ld", "2ld"),
+        ] {
+            let words = read.split(' ').map(|w| Word { text: w.into(), ..Default::default() }).collect();
+            let mut t = PageText { lines: vec![Line { words, ..Default::default() }], ..Default::default() };
+            capital_i(&mut t);
+            assert_eq!(t.lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "), want);
+        }
+    }
+
+    /// The pale picture behind a letter has one tone and a sharp rim; it stays as printed. A soft
+    /// shadow and the back of an envelope that varies in tone become white.
+    #[test]
+    fn pale_print_on_white_paper_keeps_its_colour() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 11) as u8;
+        let sun = |x: u32, y: u32| (x as i64 - 600).pow(2) + (y as i64 - 1300).pow(2) < 220 * 220;
+        let stripe = |x: u32, y: u32| (100..1140).contains(&x) && (400..440).contains(&y);
+        let text = |x: u32, y: u32| y % 40 < 14 && x % 13 < 3 && (120..1000).contains(&x) && ((200..1200).contains(&y) || (1290..1340).contains(&y));
+        let before = RgbImage::from_fn(1240, 1754, |x, y| {
+            if text(x, y) {
+                Rgb([10; 3])
+            } else if sun(x, y) {
+                Rgb([248, 239, 232])
+            } else if stripe(x, y) {
+                Rgb([243; 3])
+            } else if (1000..1200).contains(&x) && (1500..1700).contains(&y) {
+                Rgb([239 + grain(x, y); 3])
+            } else if x >= 1207 && y >= 160 {
+                // The lid of the scanner beside a narrow sheet.
+                Rgb([243; 3])
+            } else if y < 160 {
+                Rgb([(215 + y / 4) as u8; 3])
+            } else {
+                Rgb([255; 3])
+            }
+        });
+        let mut pic = before.clone();
+        level(&mut pic, 150.);
+        for (x, y) in [(600, 1100), (450, 1300), (595, 1265), (740, 1440), (102, 402), (600, 436), (1138, 420)] {
+            assert_eq!(pic.get_pixel(x, y), before.get_pixel(x, y), "{x},{y}");
+        }
+        for (x, y) in [(300, 60), (900, 120), (1100, 1600), (1040, 1540), (1225, 900), (1225, 1300)] {
+            assert!(pic.get_pixel(x, y)[0] > 250, "{x},{y}: {:?}", pic.get_pixel(x, y));
+        }
+        // Faded writing gets as dark on a pale stripe as beside it.
+        let mut pic = RgbImage::from_fn(1240, 1754, |x, y| {
+            let row = (100..1140).contains(&x) && (400..440).contains(&y);
+            Rgb([if (300..1500).contains(&y) && y % 40 / 14 == 1 && x % 13 < 3 && (120..1000).contains(&x) { 130 } else if row { 243 } else { 255 }; 3])
+        });
+        level(&mut pic, 150.);
+        let (on, beside) = (pic.get_pixel(130, 420)[0], pic.get_pixel(130, 620)[0]);
+        assert!(on < 80 && on.abs_diff(beside) < 15 && pic.get_pixel(1100, 420)[0] == 243, "{on} {beside}");
+        // Small print cuts the ground into little pieces, at 300 dpi; a mark has two pale colours.
+        let ring = |x: u32, y: u32| (x as i64 - 600).pow(2) + (y as i64 - 500).pow(2);
+        let before = RgbImage::from_fn(1240, 1754, |x, y| {
+            let print = y > 1330 && y < 1700 && (60..1180).contains(&x) && ((y - 1330) % 32 < 26 && x % 14 < 9 || x % 56 < 3);
+            Rgb(if print { [40; 3] } else if y > 1300 { [234; 3] } else if ring(x, y) < 120 * 120 { [238, 226, 214] } else if ring(x, y) < 260 * 260 { [248, 239, 232] } else { [255; 3] })
+        });
+        let mut pic = before.clone();
+        level(&mut pic, 300.);
+        let kept = pale_print(&pic, 300.);
+        // A large mark that is cut off by the edge of the page is no lid.
+        let mut mark = RgbImage::from_fn(1240, 1754, |x, y| Rgb(if y > 500 && y < 1700 && x > 500 + (y - 500) / 4 { [229, 238, 245] } else { [255; 3] }));
+        level(&mut mark, 150.);
+        assert_eq!(mark.get_pixel(1100, 1000), &Rgb([229, 238, 245]));
+        // A grainy one gets white all over instead of blotchy.
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729 + x * y * 31) >> 3) as u8 % 17;
+        let mut mark = RgbImage::from_fn(2480, 3508, |x, y| Rgb([if x + y < 700 { if (x / 16 + y / 16) % 5 == 0 { 239 } else { 231 + grain(x, y) } } else { 255 }; 3]));
+        level(&mut mark, 300.);
+        assert!(pale_print(&mark, 300.).iter().all(|t| *t == 0) && mark.get_pixel(100, 100)[0] > 247);
+        for (x, y) in [(1000, 1310), (600, 1359), (333, 1487), (700, 1615), (600, 500), (600, 300), (790, 500)] {
+            assert_eq!(pic.get_pixel(x, y), before.get_pixel(x, y), "{x},{y}");
+            assert!(kept[(y * 1240 + x) as usize] > 0, "{x},{y}");
+        }
+    }
+
+    /// A photograph on a letter stays as it is, a crumpled receipt on the white lid gets white.
+    #[test]
+    fn photographs_on_a_page_are_found() {
+        let inside = |x: u32, y: u32| (300..950).contains(&x) && (500..1000).contains(&y);
+        let page = |of: fn(u32, u32) -> u8| RgbImage::from_fn(1240, 1754, move |x, y| Rgb([if inside(x, y) { of(x, y) } else if y > 1100 && y % 40 < 14 && x % 14 < 6 { 30 } else { 253 }; 3]));
+        // Dark trees below a bright sky.
+        let before = page(|x, y| if y < 640 { 225 - (x / 60) as u8 } else { 60 + ((x / 25 * 37 + y / 25 * 53) % 120) as u8 });
+        let found = photographs(&before, 150.);
+        assert!(found.len() == 1 && found[0].iter().zip([300, 500, 950, 1000]).all(|(a, b)| a.abs_diff(b) <= 2), "{found:?}");
+        let mut pic = before.clone();
+        level(&mut pic, 150.);
+        assert!((305..945).step_by(7).all(|x| [510, 600, 700, 990].iter().all(|y| pic.get_pixel(x, *y) == before.get_pixel(x, *y))));
+        assert_eq!(pic.get_pixel(100, 700)[0], 255);
+        let receipt = page(|x, y| if y % 40 < 12 && x % 14 < 5 { 60 } else { 195 + ((x / 25 * 37 + y / 25 * 53) % 34) as u8 });
+        assert!(photographs(&receipt, 150.).is_empty());
+        // The same on grey paper, and a card with bold print.
+        let receipt = page(|x, y| if y % 40 < 12 && x % 14 < 5 { 60 } else { 165 + ((x / 25 * 37 + y / 25 * 53) % 34) as u8 });
+        assert!(photographs(&receipt, 150.).is_empty());
+        let card = page(|x, y| if y % 60 < 30 && x % 20 < 13 { 30 } else { 176 });
+        assert!(photographs(&card, 150.).is_empty());
+    }
+
+    #[test]
     fn straighten_preserves_margins() {
         let mut pic = RgbImage::from_pixel(760, 580, Rgb([255; 3]));
         for x in 45..700 {
@@ -2501,7 +3131,7 @@ pub(crate) mod tests {
                 _ => 253.,
             };
             let mut field = vec![false; 59 * 84];
-            keep_grainy_fields(&(0..field.len()).map(tone).collect::<Vec<_>>(), &mut field, 59, 84);
+            keep_grainy_fields(&(0..field.len()).map(tone).collect::<Vec<_>>(), &vec![false; field.len()], &mut field, 59, 84);
             field.iter().filter(|f| **f).count()
         };
         assert_eq!((fields(210.), fields(253.)), (0, 22));

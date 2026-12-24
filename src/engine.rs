@@ -261,7 +261,8 @@ fn each_picture(path: &Path, mut f: impl FnMut(RgbImage, f32, bool) -> bool) -> 
 }
 
 /// Remove dark scanner borders around the page: up to a quarter per side, evenly dark, and
-/// with bright paper right behind. A dark page or a dark heading with white letters stays.
+/// with bright paper right behind. A dark page, a dark heading with white letters and a
+/// coloured bar stay.
 fn crop_page_edges(img: RgbImage) -> RgbImage {
     let g = imageops::grayscale(&img);
     let (w, h) = g.dimensions();
@@ -285,8 +286,49 @@ fn crop_page_edges(img: RgbImage) -> RgbImage {
     };
     let col = |x: u32| look(&mut (0..h).step_by(2).map(|y| g.get_pixel(x, y).0[0]));
     let row = |y: u32| look(&mut (0..w).step_by(2).map(|x| g.get_pixel(x, y).0[0]));
-    let (x0, x1) = (border(w, &col), w - border(w, &|i| col(w - 1 - i)));
-    let (y0, y1) = (border(h, &row), h - border(h, &|i| row(h - 1 - i)));
+    let (mut x0, mut x1) = (border(w, &col), w - border(w, &|i| col(w - 1 - i)));
+    let (mut y0, mut y1) = (border(h, &row), h - border(h, &|i| row(h - 1 - i)));
+    // The lid of a scanner is black or grey, at most a little tinted. A narrow coloured bar beside the paper is printed,
+    // unless it goes round a corner or shows at the left and at the right, as the table under a sheet does.
+    let coloured = |line: &mut dyn Iterator<Item = &image::Rgb<u8>>| {
+        let (mut all, mut n) = (0usize, 0usize);
+        for p in line {
+            all += 1;
+            let (most, least) = (*p.0.iter().max().unwrap() as u32, *p.0.iter().min().unwrap() as u32);
+            n += (most >= 50 && (most - least) * 10 >= most * 4) as usize;
+        }
+        n * 10 >= all * 8
+    };
+    // The last two lines may be blurred.
+    let strip = |n: u32, line: &dyn Fn(u32) -> bool| (0..n.saturating_sub(2)).rev().take_while(|i| line(*i)).count() as u32;
+    let col = |x: u32| coloured(&mut (0..h).step_by(2).map(|y| img.get_pixel(x, y)));
+    let row = |y: u32| coloured(&mut (0..w).step_by(2).map(|x| img.get_pixel(x, y)));
+    let (left, right) = (strip(x0, &col), strip(w - x1, &|i| col(w - 1 - i)));
+    let (top, bottom) = (strip(y0, &row), strip(h - y1, &|i| row(h - 1 - i)));
+    // The table may be too bright at the other side to be found as a border.
+    let narrow = |line: &dyn Fn(u32) -> bool| ((w / 200).max(4)..=w / 15).contains(&((1..=w / 12).take_while(|i| line(*i)).count() as u32));
+    let table = left > 0 && (right > 0 || narrow(&|i| col(w - 1 - i))) || right > 0 && narrow(&col);
+    if !table && (left + right == 0 || top + bottom == 0) {
+        let bar = |size: u32, n: u32, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+            if n == 0 || n + 2 > size / 15 {
+                return 0;
+            }
+            // A wooden table is brown.
+            let (red, green, blue) = ys.clone().step_by(3).flat_map(|y| xs.clone().step_by(2).map(move |x| (x, y))).fold((0u64, 0u64, 0u64), |s, (x, y)| {
+                let p = img.get_pixel(x, y);
+                (s.0 + p[0] as u64, s.1 + p[1] as u64, s.2 + p[2] as u64)
+            });
+            if blue < green && (red * 4..red * 9).contains(&(green * 10)) {
+                return 0;
+            }
+            let mut v: Vec<u8> = ys.step_by(3).flat_map(|y| xs.clone().step_by(2).map(move |x| (x, y))).map(|(x, y)| g.get_pixel(x, y).0[0]).collect();
+            v.sort_unstable();
+            if v[(v.len() - 1) * 9 / 10] - v[(v.len() - 1) / 10] <= 16 { n + 2 } else { 0 }
+        };
+        let (l, r) = (bar(w, left, x0.saturating_sub(left + 2)..x0.saturating_sub(2), 0..h), bar(w, right, x1 + 2..x1 + 2 + right, 0..h));
+        let (t, b) = (bar(h, top, 0..w, y0.saturating_sub(top + 2)..y0.saturating_sub(2)), bar(h, bottom, 0..w, y1 + 2..y1 + 2 + bottom));
+        (x0, x1, y0, y1) = (x0 - l, x1 + r, y0 - t, y1 + b);
+    }
     if x0 == 0 && y0 == 0 && x1 == w && y1 == h {
         return img;
     }
@@ -483,8 +525,8 @@ fn prepare(mut page: Page, p: &Processing, models: &ocr::Models, log: &mut Vec<S
 }
 
 /// Not a page but a portrait, a view or a cover: a lot of it is darker than paper with hardly a
-/// line of text, most of it is dark and in colour, or it is all in bright or perfectly even
-/// colours. Straightening and whitening would only spoil it. Gives the number of lines; None for a page.
+/// line of text, most of it is dark and in colour, its ground changes all over the place, or it
+/// is all in bright or perfectly even colours. Straightening and whitening would only spoil it. Gives the number of lines; None for a page.
 fn picture(pg: &Page, p: &Processing, models: &ocr::Models) -> Option<usize> {
     let vivid = |img: &RgbImage| quality::colour_share(img, 150) >= 0.5 || quality::drawn(img);
     if quality::dark_share(&pg.img) < 0.2 && !vivid(&pg.img) {
@@ -493,10 +535,15 @@ fn picture(pg: &Page, p: &Processing, models: &ocr::Models) -> Option<usize> {
     // Without the dark lid around a small sheet.
     let inner = crop_page_edges(pg.img.clone());
     let dark = quality::dark_share(&inner);
-    let vivid = vivid(&inner);
+    // As good as one in strong colours: a bright room, even with labels on it, and a cover
+    // without any paper to be seen. Coloured paper and the light of a lamp stay below 150.
+    let cover = quality::colour_share(&inner, 150) >= 0.3 && quality::paper_share(&inner) < 0.15;
+    let vivid = vivid(&inner) || cover || quality::patchy(&inner);
     let most = if vivid || dark >= 0.55 && quality::colour_share(&inner, 40) >= 0.25 { 20 } else { 6 };
     let lines = models.text_lines(&inner).filter(|n| (vivid || dark >= 0.2) && *n < most)?;
-    if !vivid && dark < 0.55 && quality::shaded(&inner) {
+    // Shade glides over a page. An old photograph is as grey, but its ground is nowhere even; that
+    // of a crumpled note is not either, but it has more writing on it.
+    if !vivid && dark < 0.55 && quality::shaded(&inner) && !(lines <= 3 && quality::ground(&inner).1) {
         return None;
     }
     // A note on a dark table.
@@ -649,6 +696,11 @@ fn unwarp(pg: &mut Page, models: &ocr::Models, scan: bool) {
 /// White paper without folds, holes and dust, as far as the task wants it.
 fn clean(pg: &mut Page, p: &Processing) {
     let scan = !quality::photo(&pg.img);
+    let photographs: Vec<_> = quality::photographs(&pg.img, pg.dpi)
+        .into_iter()
+        .map(|b| b.map(|v| v as u32))
+        .map(|b| (b, imageops::crop_imm(&pg.img, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image()))
+        .collect();
     if p.folds {
         let before = pg.img.clone();
         cleanup::remove_fold_marks(&mut pg.img);
@@ -656,10 +708,15 @@ fn clean(pg: &mut Page, p: &Processing) {
         if n > 0 {
             pg.notes.push(tr!("fold lines removed", "Falzlinien entfernt"));
         }
+        // A fold is never as even as print.
+        let print = quality::pale_print(&before, pg.dpi);
+        for ((p, old), _) in pg.img.pixels_mut().zip(before.pixels()).zip(&print).filter(|(_, print)| **print > 0) {
+            *p = *old;
+        }
     }
     // Measured on noisy, slightly skewed scans: 84 → 97.7 % of the words right.
     let noisy = scan && ocr::noise_level(&pg.img) > 5.0;
-    ocr::whiten_background(&mut pg.img);
+    ocr::whiten_background(&mut pg.img, true);
     if noisy {
         pg.img = ocr::median3(&pg.img);
         pg.notes.push(tr!("image noise reduced", "Bildrauschen verringert"));
@@ -672,12 +729,18 @@ fn clean(pg: &mut Page, p: &Processing) {
         let o = residue::Options { folds: p.folds, holes: p.holes, edges: true, specks: p.dust };
         pg.notes.extend(residue::clean(&mut pg.img, pg.dpi, o).text());
     }
+    for (b, photograph) in photographs {
+        imageops::replace(&mut pg.img, &photograph, b[0] as i64, b[1] as i64);
+    }
 }
 
 /// The picture the text is read from. A page whose look must not change is cleaned on a
 /// copy; the marks of highlighter pens are hidden from the recognition only.
 fn reading_copy<'a>(pg: &'a Page, p: &Processing) -> Cow<'a, RgbImage> {
     let mut img = Cow::Borrowed(&pg.img);
+    if p.page == PageImage::Clean && ocr::coloured_paper(&pg.img) {
+        ocr::whiten_background(img.to_mut(), false);
+    }
     if quality::photo(&pg.img) {
         return img;
     }
@@ -687,7 +750,7 @@ fn reading_copy<'a>(pg: &'a Page, p: &Processing) -> Cow<'a, RgbImage> {
         quality::level(c, pg.dpi);
         cleanup::remove_specks(c, dust_size(pg.dpi), pg.dpi);
         if ocr::noise_level(c) > 5.0 {
-            ocr::whiten_background(c);
+            ocr::whiten_background(c, false);
             *c = ocr::median3(c);
         }
     }
@@ -1104,6 +1167,7 @@ impl<'a> Reader<'a> {
                 dict::restore_print(&mut t, d);
             }
         }
+        quality::capital_i(&mut t);
         quality::correct(&mut t, &self.p.corrections);
         if accurate {
             quality::flag_amount_columns(&mut t);
@@ -1149,7 +1213,7 @@ impl<'a> Reader<'a> {
         self.stage(tr!("Uncertain words are read again", "Unsichere Stellen werden noch einmal gelesen"));
         let again = ocr::OcrParams { thorough: false, det_threshold: first.det_threshold * 0.8, max_side: self.params.max_side, bands, ..first.clone() };
         let mut contrast = imageops::contrast(reading, 15.0);
-        ocr::whiten_background(&mut contrast);
+        ocr::whiten_background(&mut contrast, false);
         let mut other = m.recognize_page(&contrast, &again).ok()?;
         // Part of a page never replaces the whole one.
         if !mostly_fine && prefer_retry(t, &other) {
@@ -1384,8 +1448,23 @@ mod tests {
         let manual = RgbImage::from_fn(600, 800, |x, y| image::Rgb([if y > 760 && x % 20 < 9 { 40 } else { (180 + y / 13) as u8 }; 3]));
         let page = prepare(scan(manual.clone(), 150.), &p, &models, &mut vec![]).remove(0);
         assert!(page.img == manual, "{:?}", page.notes);
-        // A dark photo of a printed page is one to clean.
+        // An old photograph in dull greys: a house front with its windows.
+        let front = RgbImage::from_fn(1000, 1200, |x, y| {
+            let tone = [96, 150, 118, 182, 104, 165, 88, 140, 196, 110, 172][((x / 70) * 3 + (y / 85) * 5) as usize % 11];
+            image::Rgb([tone + (x / 9 + y / 11) as u8 % 9 + (x * 7919 + y * 104_729) as u8 % 5; 3])
+        });
+        let page = prepare(scan(front.clone(), 150.), &p, &models, &mut vec![]).remove(0);
+        assert!(page.img == front, "{:?}", page.notes);
         let print = quality::tests::printed_page(|_| 0.);
+        // A cover in red and black with some white print.
+        let cover = RgbImage::from_fn(print.width(), print.height(), |x, y| {
+            let white = y < 190 && print.get_pixel(x, y)[0] < 128;
+            image::Rgb(if white { [255; 3] } else if (x / 300 + y / 400) % 2 == 0 { [12; 3] } else { [215, 10, 12] })
+        });
+        let lines = models.text_lines(&cover);
+        assert!(lines.is_some_and(|n| (6..20).contains(&n)), "{lines:?}");
+        assert!(picture(&scan(cover, 150.), &p, &models).is_some());
+        // A dark photo of a printed page is one to clean.
         let dark = RgbImage::from_fn(print.width(), print.height(), |x, y| image::Rgb(print.get_pixel(x, y).0.map(|v| (v as u32 * (300 + y) / 2200) as u8)));
         assert!(picture(&scan(dark.clone(), 150.), &p, &models).is_none());
         // Nor is it in the warm light of a lamp, or a short note on the dark lid of a scanner.
@@ -1394,6 +1473,19 @@ mod tests {
             image::Rgb([v as u8, (v * 215 / 255) as u8, (v * 170 / 255) as u8])
         });
         assert!(picture(&scan(warm, 150.), &p, &models).is_none());
+        // A bright lamp that is nearly orange, and a yellow sheet on the dark lid.
+        let light = |x: u32, y: u32| 255. - 150. * ((x + y) as f32 / 2994.);
+        let lamp = RgbImage::from_fn(1240, 1754, |x, y| {
+            let v = print.get_pixel(x, y)[0] as f32 / 255. * light(x, y);
+            image::Rgb([v as u8, (v * 0.78) as u8, (v * 0.5) as u8])
+        });
+        assert!(picture(&scan(lamp, 150.), &p, &models).is_none(), "lamp");
+        let sheet = scaled(&print, 0.7058, imageops::FilterType::Triangle);
+        let mut yellow = RgbImage::from_pixel(1240, 1754, image::Rgb([20; 3]));
+        for (x, y, v) in sheet.enumerate_pixels() {
+            yellow.put_pixel(x + 180, y + 250, image::Rgb([255, 226, 120].map(|c| (c as u32 * v[0] as u32 / 255) as u8)));
+        }
+        assert!(picture(&scan(yellow, 150.), &Processing::default(), &models).is_none(), "yellow sheet");
         let hand = RgbImage::from_fn(1240, 1754, |x, y| image::Rgb([if y > 300 && y < 420 && y % 60 < 20 && x % 20 < 12 { 30 } else { (if x + y / 3 < 700 { 140 } else { 215 }) + (x * 7919 + y * 104_729) as u8 % 5 }; 3]));
         assert!(quality::dark_share(&hand) > 0.2);
         assert!(picture(&scan(hand, 150.), &p, &models).is_none(), "a shadow over a short note");
@@ -1467,6 +1559,34 @@ mod tests {
             (0..4).for_each(|k| heading.put_pixel(x + k, y, image::Rgb([255; 3])));
         }
         assert_eq!(crop_page_edges(heading).dimensions(), (600, 800), "white letters on a dark bar");
+        let mut letterhead = page(255);
+        imageops::overlay(&mut letterhead, &RgbImage::from_pixel(600, 14, image::Rgb([20, 72, 44])), 0, 0);
+        assert_eq!(crop_page_edges(letterhead.clone()).dimensions(), (600, 800), "a green bar");
+        let mut slate = page(255);
+        imageops::overlay(&mut slate, &RgbImage::from_pixel(600, 14, image::Rgb([31, 41, 55])), 0, 786);
+        assert_eq!(crop_page_edges(slate).dimensions(), (600, 800), "a slate bar");
+        let mut scan = page(15);
+        imageops::overlay(&mut scan, &letterhead, 0, 10);
+        assert_eq!(crop_page_edges(scan).dimensions(), (600, 790), "a green bar below the lid");
+        let mut table = RgbImage::from_pixel(600, 800, image::Rgb([20, 30, 90]));
+        imageops::overlay(&mut table, &RgbImage::from_pixel(560, 760, image::Rgb([240; 3])), 20, 20);
+        assert_eq!(crop_page_edges(table.clone()).dimensions(), (560, 760), "a blue table");
+        let mut table = RgbImage::from_pixel(600, 800, image::Rgb([20, 30, 90]));
+        imageops::overlay(&mut table, &RgbImage::from_pixel(520, 780, image::Rgb([240; 3])), 80, 20);
+        assert_eq!(crop_page_edges(table).dimensions(), (520, 780), "more of it at the left than above");
+        let mut table = RgbImage::from_pixel(600, 800, image::Rgb([88, 58, 38]));
+        imageops::overlay(&mut table, &RgbImage::from_pixel(560, 800, image::Rgb([240; 3])), 20, 0);
+        assert_eq!(crop_page_edges(table).dimensions(), (560, 800), "a table at both sides");
+        let mut wood = RgbImage::from_fn(600, 800, |x, _| image::Rgb([60 + (x / 7 % 5 * 9) as u8, 32 + (x / 7 % 5 * 9) as u8, 8 + (x / 7 % 5 * 9) as u8]));
+        imageops::overlay(&mut wood, &RgbImage::from_pixel(600, 760, image::Rgb([240; 3])), 0, 0);
+        assert_eq!(crop_page_edges(wood).dimensions(), (600, 760), "a wooden table below");
+        let along = |v: u32| [60, 38, 22].map(|c| (c + v / 3 % 4 * 3) as u8);
+        let mut wood = RgbImage::from_fn(600, 800, |_, y| image::Rgb(along(y)));
+        imageops::overlay(&mut wood, &RgbImage::from_pixel(600, 770, image::Rgb([240; 3])), 0, 0);
+        assert_eq!(crop_page_edges(wood).dimensions(), (600, 770), "a wooden table with its grain along the sheet");
+        let mut wood = RgbImage::from_fn(600, 800, |x, _| image::Rgb(if x < 300 { [88, 58, 38] } else { [128, 90, 60] }));
+        imageops::overlay(&mut wood, &RgbImage::from_pixel(560, 800, image::Rgb([240; 3])), 18, 0);
+        assert_eq!(crop_page_edges(wood).width(), 582, "a table that is brighter at the right");
     }
 
     #[test]

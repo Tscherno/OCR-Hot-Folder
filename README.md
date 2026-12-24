@@ -26,7 +26,7 @@ server: no cloud, no account, no graphics card.
 2. **Input.** The service notices the new file and leaves it alone until it is complete. A scan that is still being
    transferred is never read halfway.
 3. **Processing.** This is where the time goes. The page is turned upright and straightened. Grey paper becomes white, fold
-   lines, streaks, dust and punch holes are removed as far as possible, and the paper size stays the same. Photographs and covers with hardly any text are left as they are. Then every line is read from several
+   lines, streaks, dust and punch holes are removed as far as possible, and the paper size stays the same. Table rules, coloured areas, pale logos and photographs on the page stay as printed; whole photographs and covers with hardly any text are left as they are. Then every line is read from several
    slightly different cut-outs, the readings vote, and the words are checked against word lists.
 4. **Output.** The finished PDF looks like the page, only cleaner, and has the text invisibly behind it. It
    appears in one piece in the folder that Paperless watches (`consume`).
@@ -78,18 +78,18 @@ specks of the back on the letter. All pages are invented.*
 
 | Page | Paperless-ngx alone | With OCR Hot Folder | in the fast mode |
 |---|---|---|---|
-| Clean print | 99.1 % | 100.0 % | 99.8 % |
-| Crooked, 200 dpi | 99.1 % | 99.6 % | 99.3 % |
+| Clean print | 99.1 % | 100.0 % | 100.0 % |
+| Crooked, 200 dpi | 99.1 % | 100.0 % | 99.6 % |
 | Folded, punched, dusty, on grey paper | 98.2 % | 98.9 % | 98.9 % |
-| Back shows through | 98.9 % | 100.0 % | 97.2 % |
+| Back shows through | 98.9 % | 100.0 % | 96.3 % |
 | Fax | 91.0 % | 98.9 % | 98.7 % |
 | Photo taken with a phone | 91.3 % | 99.8 % | 100.0 % |
-| **All** | **96.3 %** | **99.5 %** | **99.0 %** |
+| **All** | **96.3 %** | **99.6 %** | **98.9 %** |
 
 This is our own small test with drawn pages, so take it as a hint and try your own scans. The program was improved with
 a similar set of the same documents, and since version 0.2.3 also with these pages. Five pages of a kind are few, and photos vary most: in an earlier set Paperless read only 57 % of their words
 correctly, OCR Hot Folder nearly all. Missing and misread words are counted. Extra ones come on top: none in the accurate mode,
-2 in the fast mode, 2 with Paperless. Both sides ran on the same server with four cores:
+1 in the fast mode, 2 with Paperless. Both sides ran on the same server with four cores:
 the recognition of Paperless-ngx 3.6 (OCRmyPDF) with the default settings for German and English, OCR Hot Folder with *Flatten photographed pages* switched on, which is off by default.
 The scripts are in [tests](tests), see [Development](#development).
 

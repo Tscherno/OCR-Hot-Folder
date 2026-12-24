@@ -738,7 +738,7 @@ pub fn encode_page(picture: &RgbImage, dpi: f32, ink: bool, o: &PdfOptions) -> R
     // Small: text as a sharp 1-bit layer over a strongly reduced background picture.
     let mut layers = None;
     let mut page_dpi = dpi;
-    if o.size == PdfSize::Small && (keep_gray || !ocr::is_bilevel(look)) && !crate::quality::photo(look) {
+    if o.size == PdfSize::Small && (keep_gray || !ocr::is_bilevel(look)) && !(crate::quality::photo(look) || crate::quality::patchy(look)) {
         let (background, background_dpi, mask, w, h, color) = mrc_layers(look, &page, dpi);
         (page, page_dpi, layers) = (background, background_dpi, Some((mask, w, h, color)));
     }

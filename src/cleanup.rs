@@ -20,17 +20,18 @@ struct Pass {
     diff: i32,
     /// Only lines that are grey, not black (fold creases; keeps printed rules and text).
     gray_only: bool,
+    /// Leave lines alone that a computer has drawn.
+    keep_drawn: bool,
 }
 
 /// Where a printed rule runs, as in a table: unbroken, with both ends well inside the page.
 /// Folds and streaks run to the edge or fade out. Before and behind it there may be text.
-fn rule(dark: &[bool]) -> Option<std::ops::Range<usize>> {
+fn rule(dark: &[bool], margin: usize) -> Option<std::ops::Range<usize>> {
     let (len, run) = (dark.len(), (dark.len() / 40).max(12));
     let solid = |s: &[bool]| s.iter().filter(|d| **d).count() * 10 >= s.len() * 8;
     let starts = |s: &[bool]| s[0] && solid(s);
     let Some(first) = dark.windows(run).position(starts) else { return None };
     let Some(last) = dark.windows(run).rposition(|s| s[run - 1] && solid(s)).map(|i| i + run) else { return None };
-    let margin = len / 30;
     let clean = |s: &[bool]| s.iter().filter(|d| **d).count() * 100 <= s.len() * 35;
     let ends = first > margin && len - last > margin && last > first;
     (ends && solid(&dark[first..last]) && clean(&dark[..first]) && clean(&dark[last..])).then_some(first..last)
@@ -84,8 +85,11 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
                 v + p.diff < (l[idx(i - r, j)] as i32).min(l[idx(i + r, j)] as i32)
             })
         };
-        if let Some(run) = rule(&(0..len).map(dark).collect::<Vec<_>>()) {
-            // The fold of a small sheet ends inside the picture too, but its tone varies.
+        // Rules from left to right can go on nearly to the edge, streaks run from top to bottom.
+        if let Some(run) = rule(&(0..len).map(dark).collect::<Vec<_>>(), len / if p.vertical { 30 } else { 100 }) {
+            // The fold of a small sheet ends inside the picture too, but its tone varies. A pale line
+            // that goes on nearly to the edge is one: rules are at least 45 levels darker there.
+            let near = run.start.min(len - run.end) <= len / 30;
             let run: Vec<usize> = run.collect();
             let tones: Vec<u8> = run
                 .chunks_exact((len / 25).max(8).min(run.len()))
@@ -95,8 +99,25 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
                     *v.select_nth_unstable(middle).1
                 })
                 .collect();
-            let even = tones.iter().max().unwrap() - tones.iter().min().unwrap() <= 45;
-            if !p.gray_only || even {
+            // A crease is never as dark as the thin lines of a chart, whose tone varies more.
+            // On coloured or grey paper every step is smaller.
+            let below = |j: usize| (l[idx(a - r, j)].min(l[idx((b + r).min(n - 1), j)]) as i32, (a..=b).map(|i| l[idx(i, j)]).min().unwrap() as i32);
+            let mut depth: Vec<i32> = run.iter().step_by(8).map(|&j| below(j)).map(|(paper, ink)| (paper - ink) * 255 / paper.max(1)).collect();
+            depth.sort_unstable();
+            let deep = depth[depth.len() / 2];
+            let even = (tones.iter().max().unwrap() - tones.iter().min().unwrap()) as i32 <= (deep * 3 / 5).max(45);
+            if (even || !p.gray_only) && !(near && deep < 40) {
+                continue;
+            }
+        }
+        // Dirt on the glass draws along the way the sheet moves, from top to bottom, on a turned page
+        // from left to right: from the first to the last pixel and exactly straight.
+        let end = (len / 110).max(2);
+        let first = |j: usize| (a.saturating_sub(2)..=(b + 2).min(n - 1)).find(|&i| l[idx(i, j)] < 128);
+        let dirt = p.vertical || first(0).is_some() && (0..end).chain(len - end..len).all(|j| first(j) == first(0));
+        if p.keep_drawn {
+            let white = |j: &usize| l[idx(a - r, *j)].min(l[idx((b + r).min(n - 1), *j)]) >= 253;
+            if drawn((0..len).filter(white).map(|j| (a..=b).map(|i| l[idx(i, j)]).min().unwrap()).collect(), len, dirt) {
                 continue;
             }
         }
@@ -112,7 +133,10 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
         }
         let pos = vals.len() / 2;
         let tone = *vals.select_nth_unstable(pos).1;
-        let end = (len / 110).max(2);
+        // A black line from left to right divides a form.
+        if p.keep_drawn && !dirt && tone < 90 {
+            continue;
+        }
         let reaches_edge = (0..end).any(|j| darker(mid, j) || darker(mid, len - 1 - j));
         if !p.gray_only && (!reaches_edge || edge_hits < edge / 4 + 1) {
             // Faint printed rules on noisy paper can vary by ~15 levels
@@ -181,17 +205,34 @@ fn streak_pass(img: &mut RgbImage, p: &Pass) -> usize {
 /// Streaks from a dirty scanner glass. `direction`: vertical | horizontal | both.
 /// `sensitivity` 0..100: higher also finds shorter or fainter lines.
 pub fn remove_scan_lines(img: &mut RgbImage, direction: &str, sensitivity: u8) -> usize {
+    remove_lines(img, direction, sensitivity, false)
+}
+
+fn remove_lines(img: &mut RgbImage, direction: &str, sensitivity: u8, keep_drawn: bool) -> usize {
     let s = sensitivity.min(100) as f32 / 100.0;
     let coverage = 0.9 - 0.6 * s;
     let diff = (35.0 - 20.0 * s) as i32;
     let mut n = 0;
     if direction != "horizontal" {
-        n += streak_pass(img, &Pass { vertical: true, coverage, max_width: 8, diff, gray_only: false });
+        n += streak_pass(img, &Pass { vertical: true, coverage, max_width: 8, diff, gray_only: false, keep_drawn });
     }
     if direction == "horizontal" || direction == "both" {
-        n += streak_pass(img, &Pass { vertical: false, coverage, max_width: 6, diff, gray_only: false });
+        n += streak_pass(img, &Pass { vertical: false, coverage, max_width: 6, diff, gray_only: false, keep_drawn });
     }
     n
+}
+
+/// Drawn by a computer: on white paper the tone of the line is the same everywhere. Dirt on the
+/// glass of a scanner always varies a little, unless it is black.
+fn drawn(mut tones: Vec<u8>, len: usize, no_black: bool) -> bool {
+    // A dashed line has gaps.
+    tones.retain(|t| *t < 250);
+    if tones.len() * 3 < len {
+        return false;
+    }
+    let middle = tones.len() / 2;
+    let tone = *tones.select_nth_unstable(middle).1;
+    (!no_black || tone >= 90) && tones.iter().filter(|t| t.abs_diff(tone) <= 1).count() * 100 >= tones.len() * 97
 }
 
 /// First follow narrow tracks with stable width and optical
@@ -206,9 +247,9 @@ pub fn repair_scan_lines(img: &mut RgbImage, direction: &str, sensitivity: u8) -
         if vertical {
             count += crate::quality::repair_bands(img,sensitivity.min(100));
         }
-        count += repair_tracks(img, vertical, sensitivity.min(100));
+        count += repair_tracks(img, vertical, sensitivity.min(100), direction == "both");
     }
-    count + remove_scan_lines(img, direction, sensitivity)
+    count + remove_lines(img, direction, sensitivity, direction == "both")
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +262,7 @@ struct Sample {
 
 /// A hit is a dark run bounded by paper of similar colour. Match the first
 /// and last bands before fitting the entire track, to exclude printed rules.
-fn repair_tracks(img: &mut RgbImage, vertical: bool, sensitivity: u8) -> usize {
+fn repair_tracks(img: &mut RgbImage, vertical: bool, sensitivity: u8, keep_drawn: bool) -> usize {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let (n, len) = if vertical { (w, h) } else { (h, w) };
     if len < 200 || n < 55 {
@@ -329,6 +370,16 @@ fn repair_tracks(img: &mut RgbImage, vertical: bool, sensitivity: u8) -> usize {
             if hits.len() < support || hits[0].row.min(len - 1 - hits.last().unwrap().row) > len / 55 {
                 continue;
             }
+            let white = |p: &&Sample| lum[at(p.start - 1, p.row)].min(lum[at(p.start + p.width, p.row)]) >= 253;
+            if keep_drawn && drawn(hits.iter().filter(white).map(|p| lum[at(p.start, p.row)]).collect(), len, vertical) {
+                continue;
+            }
+            // A black line from left to right divides a form; see `streak_pass`.
+            let (first, last) = (hits[0], hits[hits.len() - 1]);
+            let dirt = vertical || first.start == last.start && (first.row + len - 1 - last.row) < len / 55;
+            if keep_drawn && !dirt && median(&mut hits.iter().map(|p| (p.start..p.start + p.width).map(|x| lum[at(x, p.row)] as usize).min().unwrap()).collect::<Vec<_>>()) < 120 {
+                continue;
+            }
             // Restrict correction to observed stretches. Bridge small holes in
             // the evidence (ink crossings), never the larger gaps of a broken line.
             let continuous = hits.len() * 100 >= len * 65;
@@ -379,7 +430,7 @@ pub fn remove_fold_marks(img: &mut RgbImage) -> usize {
     flatten_background(img);
     let mut n = 0;
     for vertical in [true, false] {
-        n += streak_pass(img, &Pass { vertical, coverage: 0.45, max_width: 12, diff: 12, gray_only: true });
+        n += streak_pass(img, &Pass { vertical, coverage: 0.45, max_width: 12, diff: 12, gray_only: true, keep_drawn: false });
     }
     n
 }
@@ -394,6 +445,9 @@ pub fn flatten_background(img: &mut RgbImage) {
     let l = luma(img);
     // 90th percentile of every block is the paper brightness there.
     let mut bg = vec![255f32; bw * bh];
+    let mut colour = vec![0f32; bw * bh];
+    let mut hue = vec![[1f32; 3]; bw * bh];
+    let mut white_on_dark = vec![false; bw * bh];
     for by in 0..bh {
         for bx in 0..bw {
             let mut hist = [0u32; 256];
@@ -404,19 +458,43 @@ pub fn flatten_background(img: &mut RgbImage) {
                     cnt += 1;
                 }
             }
-            let mut acc = 0;
+            let (mut acc, mut middle) = (0, 0.);
             for (v, c) in hist.iter().enumerate() {
                 acc += c;
+                if (acc - c) * 2 < cnt && acc * 2 >= cnt {
+                    middle = v as f32;
+                }
                 if acc as f32 >= cnt as f32 * 0.9 {
-                    bg[by * bw + bx] = v as f32;
+                    let row = |y: u32| (bx as u32 * block..((bx as u32 + 1) * block).min(w)).map(move |x| (x, y));
+                    let pixels = || (by as u32 * block..((by as u32 + 1) * block).min(h)).flat_map(row).map(|(x, y)| (img.get_pixel(x, y), l[(y * w + x) as usize]));
+                    let k = by * bw + bx;
+                    let mut mean = mean_colour(v as u8, pixels());
+                    (bg[k], colour[k]) = (v as f32, paper_level(v as u8, mean) - v as f32);
+                    white_on_dark[k] = white_print(middle, v as f32);
+                    if white_on_dark[k] {
+                        mean = mean_colour(middle as u8, pixels());
+                    }
+                    hue[k] = mean.map(|c| c / mean[0].max(mean[1]).max(mean[2]).max(1.));
                     break;
                 }
             }
         }
     }
+    // A shadow has about the colour of the paper, however deep it is, even if daylight falls into
+    // the shadow of a lamp. Anything else is printed.
+    let mut order: Vec<usize> = (0..bg.len()).collect();
+    order.sort_by(|i, j| bg[*i].total_cmp(&bg[*j]));
+    let paper = hue[order[order.len() * 3 / 4]];
+    let printed: Vec<bool> = hue.iter().map(|c| (0..3).any(|k| (c[k] - paper[k]).abs() >= 0.4)).collect();
+    (0..bg.len()).filter(|k| white_on_dark[*k] && printed[*k]).for_each(|k| bg[k] = 0.);
     keep_sharp_grey_regions(&mut bg, bw, bh);
+    // Where the paper is white already, no fold makes it that dark: a picture.
+    if bg.iter().filter(|v| **v >= 248.).count() * 2 > bg.len() {
+        bg.iter_mut().zip(&printed).filter(|(v, print)| **print && (110. ..188.).contains(*v)).for_each(|(v, _)| *v = 250.);
+    }
     // Blocks covered by pictures or dense print: take the brightest neighbour instead.
     let src = bg.clone();
+    let has_paper = src.iter().filter(|v| **v >= 110.).count() * 2 >= src.len();
     for by in 0..bh {
         for bx in 0..bw {
             if src[by * bw + bx] >= 110.0 {
@@ -431,9 +509,11 @@ pub fn flatten_background(img: &mut RgbImage) {
                     }
                 }
             }
-            bg[by * bw + bx] = best;
+            // Nothing but a picture or a dark bar all around: leave it, unless the whole scan is dark.
+            bg[by * bw + bx] = if best < 110. && (best == 0. || has_paper && printed[by * bw + bx]) { 250. } else { best };
         }
     }
+    bg.iter_mut().zip(&colour).for_each(|(b, c)| *b += c);
     let at = |fx: f32, fy: f32| -> f32 {
         let fx = fx.clamp(0.0, (bw - 1) as f32);
         let fy = fy.clamp(0.0, (bh - 1) as f32);
@@ -448,16 +528,32 @@ pub fn flatten_background(img: &mut RgbImage) {
         let b = at(x as f32 / block as f32 - 0.5, y as f32 / block as f32 - 0.5).max(40.0);
         let f = (250.0 / b).clamp(1.0, 3.0);
         if f > 1.01 {
-            for c in 0..3 {
-                p.0[c] = (p.0[c] as f32 * f).min(255.0) as u8;
-            }
+            p.0.iter_mut().for_each(|c| *c = (*c as f32 * f).min(255.) as u8);
         }
     }
 }
 
+/// The mean colour of all pixels of about this brightness.
+pub fn mean_colour<'a>(level: u8, pixels: impl Iterator<Item = (&'a image::Rgb<u8>, u8)>) -> [f32; 3] {
+    let (sum, n) = pixels.filter(|(_, l)| l.abs_diff(level) <= 3).fold(([0u64; 3], 0u64), |(s, n), (p, _)| (std::array::from_fn(|c| s[c] + p.0[c] as u64), n + 1));
+    sum.map(|s| s as f32 / n.max(1) as f32)
+}
+
+/// How bright paper of this brightness and colour counts as. Yellowish paper is to get white, but a
+/// strong colour is bright enough when its strongest part is: orange would become yellow otherwise.
+pub fn paper_level(level: u8, colour: [f32; 3]) -> f32 {
+    let (max, min) = (colour[0].max(colour[1]).max(colour[2]), colour[0].min(colour[1]).min(colour[2]));
+    level as f32 + (max - level as f32).max(0.) * ((max - min - 50.) / 40.).clamp(0., 1.)
+}
+
+/// The brightest tenth of a dark coloured bar is its white print, not paper in a shadow.
+fn white_print(middle: f32, bright: f32) -> bool {
+    middle < 145. && middle < bright * 0.7
+}
+
 /// Grey areas with sharp borders (a grey card, a coloured form, a shaded box) are part of the
 /// document, not shadows: shadows and uneven light change gradually from block to block.
-/// Such regions get the paper level, so they are left as they are.
+/// Such regions get the paper level, so they keep their distance to the paper.
 fn keep_sharp_grey_regions(bg: &mut [f32], bw: usize, bh: usize) {
     let mut s: Vec<f32> = bg.iter().cloned().filter(|v| *v >= 110.0).collect();
     if s.is_empty() {
@@ -512,7 +608,7 @@ fn keep_sharp_grey_regions(bg: &mut [f32], bw: usize, bh: usize) {
         }
         if border > 0 && sharp * 10 >= border * 6 {
             for &i in &members {
-                bg[i] = 250.0;
+                bg[i] = paper;
             }
         }
     }
@@ -532,11 +628,14 @@ pub fn flatten_lines(img: &mut RgbImage, columns: bool) {
             hist[l[idx(i, j)] as usize] += 1;
             cnt += 1;
         }
-        let mut acc = 0;
+        let (mut acc, mut middle) = (0, 0.);
         for (v, c) in hist.iter().enumerate() {
             acc += c;
+            if (acc - c) * 2 < cnt && acc * 2 >= cnt {
+                middle = v as f32;
+            }
             if acc as f32 >= cnt as f32 * 0.9 {
-                return v as f32;
+                return if white_print(middle, v as f32) { 0. } else { v as f32 };
             }
         }
         255.0
@@ -586,7 +685,13 @@ pub fn flatten_lines(img: &mut RgbImage, columns: bool) {
         let step_in = if a > 0 { (levels[a - 1] - levels[a]).max(0.0) } else { depth };
         let step_out = if b + 1 < n { (levels[b + 1] - levels[b]).max(0.0) } else { depth };
         let crisp = step_in > depth * 0.5 && step_out > depth * 0.5;
-        let sharp = depth > 0.0 && !(a == 0 && b + 1 >= n) && (crisp || (sharp_in && sharp_out && plateau && b - a + 1 > 2 * t));
+        // A thin line across the whole page that a computer has drawn.
+        let line = || {
+            let darkest = (a..=b).min_by(|i, j| levels[*i].total_cmp(&levels[*j])).unwrap();
+            let white = |j: &usize| a >= 2 && b + 2 < n && l[idx(a - 2, *j)].min(l[idx(b + 2, *j)]) >= 253;
+            b - a < 8 && drawn((0..len).filter(white).map(|j| l[idx(darkest, j)]).collect(), len, columns)
+        };
+        let sharp = depth > 0.0 && !(a == 0 && b + 1 >= n) && (crisp || (sharp_in && sharp_out && plateau && b - a + 1 > 2 * t) || line());
         if sharp {
             for k in keep.iter_mut().take(b + 1).skip(a) {
                 *k = true;
@@ -603,10 +708,7 @@ pub fn flatten_lines(img: &mut RgbImage, columns: bool) {
         for j in 0..len {
             let o = idx(i, j);
             let (x, y) = ((o % w) as u32, (o / w) as u32);
-            let px = img.get_pixel_mut(x, y);
-            for c in 0..3 {
-                px.0[c] = (px.0[c] as f32 * f).min(255.0) as u8;
-            }
+            img.get_pixel_mut(x, y).0.iter_mut().for_each(|c| *c = (*c as f32 * f).min(255.) as u8);
         }
     }
 }
@@ -899,8 +1001,8 @@ pub fn find_fold_traces(img: &RgbImage, dpi: f32, vertical: bool) -> Vec<FoldTra
     }
     let min_fw = (dpi / 150.0).max(2.0);
     let max_fw = dpi / 10.0;
-    // (segment, position, half width, depth)
-    let mut found: Vec<(usize, f32, f32, f32)> = Vec::new();
+    // (segment, position, half width, depth, tone)
+    let mut found: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
     let mut rules: Vec<(usize, usize)> = Vec::new();
     let mut vals = Vec::with_capacity(seg);
     for k in 0..n_seg {
@@ -965,12 +1067,12 @@ pub fn find_fold_traces(img: &RgbImage, dpi: f32, vertical: bool) -> Vec<FoldTra
             if (lo.saturating_sub(3)..=(hi + 3).min(across - 1)).any(|b| spiky[b] > 0.06) {
                 continue;
             }
-            found.push((k, (lo + hi) as f32 / 2.0, fw / 2.0, depth));
+            found.push((k, (lo + hi) as f32 / 2.0, fw / 2.0, depth, v));
         }
     }
     // Link the dips into lines: next segment within a few steps, position drifting little.
     found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
-    let mut chains: Vec<Vec<(usize, f32, f32, f32)>> = Vec::new();
+    let mut chains: Vec<Vec<(usize, f32, f32, f32, f32)>> = Vec::new();
     for d in found {
         let mut best: Option<(usize, f32)> = None;
         for (ci, c) in chains.iter().enumerate() {
@@ -989,15 +1091,78 @@ pub fn find_fold_traces(img: &RgbImage, dpi: f32, vertical: bool) -> Vec<FoldTra
         }
     }
     let min_span = (n_seg / 5).max(4);
+    chains.retain(|c| c.len() >= 4 && c[c.len() - 1].0 - c[0].0 + 1 >= min_span);
+    // Lines a fold can look like are rules only beside several others, as in a table or a pattern.
+    let places = |least: Rule| {
+        let mut lines: Vec<_> = chains.iter().filter(|c| grey_rule(c, n_seg, dpi) >= Some(least)).collect();
+        lines.sort_by(|a, b| a[0].1.total_cmp(&b[0].1));
+        lines.dedup_by(|b, a| b[0].1 - a[0].1 < dpi / 8.);
+        lines
+    };
+    let (pale, sure) = (places(Rule::Even), places(Rule::Sure).len());
+    // A letter folded into four has three folds. They end near the edge of the sheet, those of a
+    // table together and further inside.
+    let table = || {
+        let ends = |of: fn(&(usize, f32, f32, f32, f32)) -> usize, last: bool| {
+            let v = || pale.iter().map(|c| of(&c[if last { c.len() - 1 } else { 0 }]));
+            (v().min().unwrap(), v().max().unwrap())
+        };
+        let (from, to) = (ends(|p| p.0, false), ends(|p| p.0, true));
+        from.1 - from.0 <= 1 && to.1 - to.0 <= 1 && from.0 >= 3 && to.1 + 3 < n_seg
+    };
+    let even = pale.len() > 3 || pale.len() == 3 && (sure > 0 || table());
+    let sure = sure >= 3;
+    let is_rule = |c: &[(usize, f32, f32, f32, f32)]| match grey_rule(c, n_seg, dpi) {
+        Some(Rule::Sure) => true,
+        Some(Rule::Even) => even,
+        Some(Rule::Uneven) => sure,
+        None => false,
+    };
     chains
         .into_iter()
-        .filter(|c| c.len() >= 4 && c[c.len() - 1].0 - c[0].0 + 1 >= min_span)
+        // The shadow of a sheet edge is no rule either.
+        .filter(|c| !is_rule(c) || c[0].1 < dpi / 8. || c[0].1 > across as f32 - dpi / 8.)
         .map(|c| FoldTrace { vertical, points: c.iter().map(|d| (d.0, d.1, d.2)).collect() })
         // A line that continues a printed rule is that rule (faint parts of it), not a fold.
         .filter(|t| {
             rules.iter().filter(|(k, a)| t.at(*k).map(|(p, _)| (p - *a as f32).abs() <= 3.0).unwrap_or(false)).count() < 2
         })
         .collect()
+}
+
+/// A grey printed rule, as in a table: much darker than the paper, of one tone, and both ends
+/// inside the page unless the tone does not change at all. Measured on scans: folds are at most
+/// 25 levels darker and vary by 7 to 37; only thin rules vary by more than a quarter.
+fn grey_rule(line: &[(usize, f32, f32, f32, f32)], n_seg: usize, dpi: f32) -> Option<Rule> {
+    let sorted = |of: fn(&(usize, f32, f32, f32, f32)) -> f32| {
+        let mut v: Vec<f32> = line.iter().map(of).collect();
+        v.sort_by(f32::total_cmp);
+        v
+    };
+    // Compared with the ground, as a line may run over a picture.
+    let (depth, tone, ink) = (sorted(|p| p.3), sorted(|p| p.4), sorted(|p| 255. * p.3 / (p.3 + p.4).max(1.)));
+    let share = |v: &[f32], tenth: usize| v[(v.len() - 1) * tenth / 10];
+    let margin = (n_seg / 30).max(1);
+    let inside = line[0].0 >= margin && line[line.len() - 1].0 + margin < n_seg;
+    let (deep, spread) = (share(&depth, 5), share(&tone, 9) - share(&tone, 1));
+    let thin = share(&sorted(|p| p.2), 5) * 2. < dpi / 63.;
+    let most = if thin { (deep / 2.).max(25.) } else { deep / 3. };
+    let sure = if inside { deep >= 35. && spread <= most } else { deep >= 28. && share(&ink, 9) - share(&ink, 1) <= 2. };
+    if sure {
+        Some(Rule::Sure)
+    } else if inside && line.len() >= 8 && spread <= 5. {
+        Some(Rule::Even)
+    } else {
+        (inside && deep >= 20. && spread <= deep / 2.).then_some(Rule::Uneven)
+    }
+}
+
+/// How much a line looks like a printed rule. A fold can be pale and of one tone, or dark.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Rule {
+    Uneven,
+    Even,
+    Sure,
 }
 
 /// Clean what is left along fold traces: in the band of each fold, light grey pixels without
@@ -1589,5 +1754,187 @@ mod output_clean_tests {
         assert!(left(500, 90, 830) > 700, "rule: {}", left(500, 90, 830));
         assert!(left(1100, 150, 850) < 100, "small sheet: {}", left(1100, 150, 850));
         assert!(left(900, 0, 1000) < 100, "fold: {}", left(900, 0, 1000));
+    }
+
+    /// Three pale folds of one tone, as in a letter folded into four, are no table.
+    #[test]
+    fn three_even_folds_go() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) >> 4) as f32 % 3.;
+        let mut img = RgbImage::from_fn(1654, 2339, |x, y| {
+            let end = (x.min(1653 - x) as f32 - 50.).clamp(0., 20.) / 20.;
+            let dip: f32 = [585., 1170., 1755.].iter().map(|m| 14. * end * (-((y as f32 - m) / 3.).powi(2)).exp()).sum();
+            Rgb([(254. - dip - grain(x, y)) as u8; 3])
+        });
+        assert_eq!(find_fold_traces(&img, 200., false).len(), 3);
+        remove_fold_marks(&mut img);
+        for y in [585, 1170, 1755] {
+            let left = (0..1654).filter(|x| img.get_pixel(*x, y)[0] < 246).count();
+            assert!(left < 160, "fold at {y}: {left}");
+        }
+    }
+
+    /// The folds of a sheet with a little of the white lid at both sides, one of them very even.
+    #[test]
+    fn folds_that_end_just_before_the_edge_go() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) >> 4) as f32 % 3.;
+        let before = RgbImage::from_fn(1701, 2339, |x, y| {
+            let at = |m: f32, deep: f32| if (24..1677).contains(&x) { deep * (-((y as f32 - m) / 2.5).powi(2)).exp() } else { 0. };
+            let text = (1545..1580).contains(&y) && x % 23 < 4 && (200..1200).contains(&x);
+            Rgb([if text { 30 } else { (254. - at(780., 24.) - at(1560., 28. + (x / 200 % 3) as f32 * 4.) - grain(x, y)) as u8 }; 3])
+        });
+        let mut img = before.clone();
+        repair_scan_lines(&mut img, "both", 70);
+        remove_fold_marks(&mut img);
+        fold_residue_rounds(&before, &mut img, 200., 5);
+        let left = |y: u32, from: u32| (from..1650).filter(|x| img.get_pixel(*x, y)[0] < 244).count();
+        assert!(left(780, 40) < 160 && left(1560, 1250) < 60, "{} {}", left(780, 40), left(1560, 1250));
+    }
+
+    /// A shadow on a page in dim light goes, though it is far darker than the paper beside it.
+    #[test]
+    fn deep_shadows_on_a_dim_page_go() {
+        let mut img = RgbImage::from_fn(1240, 1754, |x, y| {
+            let shade = 1. - 0.4 / (1. + (-(x as f32 + y as f32 - 2100.) / 90.).exp());
+            Rgb([if y % 45 < 14 && x % 17 < 4 { 30 } else { (192. * shade) as u8 }; 3])
+        });
+        flatten_background(&mut img);
+        for (x, y) in [(110, 100), (1200, 1740), (1100, 1200), (800, 1650)] {
+            let v = (x..x + 17).map(|x| img.get_pixel(x, y / 45 * 45 + 30)[0]).max().unwrap();
+            assert!(v > 235, "{x},{y}: {v}");
+        }
+        // Half of the light is gone, on a grey, a white and a warm page, once the rest is white; in the
+        // last one the light in the shadow is that of the day.
+        for (paper, least, day) in [([192, 192, 192], 0.5, [1.; 3]), ([235, 235, 235], 0.45, [1.; 3]), ([250, 232, 205], 0.45, [1.; 3]), ([235, 235, 235], 0.5, [0.74, 0.88, 1.12f32])] {
+            let mut img = RgbImage::from_fn(1240, 1754, |x, y| {
+                let shade = 1. - (1. - least) / (1. + (-(x as f32 + y as f32 - 2100.) / 90.).exp());
+                let deep = (1. - shade) / (1. - least);
+                Rgb(if y % 45 < 14 && x % 17 < 4 { [30; 3] } else { std::array::from_fn(|c| (paper[c] as f32 * shade * (1. + (day[c] - 1.) * deep)) as u8) })
+            });
+            crate::quality::level(&mut img, 150.);
+            remove_fold_marks(&mut img);
+            let grey = img.enumerate_pixels().filter(|(x, y, p)| y % 45 > 20 && x % 17 > 6 && p[1] < 200).count();
+            assert!(grey * 100 < 1240 * 1754 * 4, "{paper:?} {day:?}: {grey}");
+        }
+    }
+
+    /// A coloured bar with white print and the darker fields of a form on coloured paper are no
+    /// paper in a shadow.
+    #[test]
+    fn the_fold_step_leaves_coloured_areas_even() {
+        let text = |x: u32, y: u32| (400..1900).contains(&x) && y % 40 < 24 && x % 14 < 5;
+        let bar = Rgb([1, 101, 135]);
+        let mut img = RgbImage::from_fn(2480, 3508, |x, y| if y < 3260 { Rgb([255; 3]) } else if text(x, y) { Rgb([255; 3]) } else { bar });
+        remove_fold_marks(&mut img);
+        assert!((3265..3500).step_by(7).flat_map(|y| (0..2480).step_by(11).map(move |x| (x, y))).all(|(x, y)| text(x, y) || img.get_pixel(x, y) == &bar));
+        let field = |x: u32, y: u32| (300..1400).contains(&x) && (1000..1500).contains(&y);
+        let mut img = RgbImage::from_fn(2480, 3508, |x, y| Rgb(if field(x, y) { [222, 180, 110] } else { [250, 203, 128] }));
+        remove_fold_marks(&mut img);
+        let tones: Vec<u8> = (310..1390).step_by(20).flat_map(|x| [1010, 1250, 1490].map(|y| img.get_pixel(x, y)[1])).collect();
+        let paper = img.get_pixel(850, 960)[1];
+        assert_eq!(img.get_pixel(850, 960), &Rgb([250, 203, 128]));
+        assert!(tones.iter().max().unwrap() - tones.iter().min().unwrap() <= 6 && paper > tones[0] + 15, "{tones:?} {paper}");
+        // Orange stays orange.
+        let mut plain = img.clone();
+        crate::ocr::whiten_background(&mut plain, false);
+        assert!(crate::ocr::coloured_paper(&img) && plain.get_pixel(850, 960)[1] > 245);
+        crate::ocr::whiten_background(&mut img, true);
+        let p = img.get_pixel(850, 960).0.map(|c| c as f32);
+        assert!((p[1] / p[0] - 203. / 250.).abs() < 0.03, "{p:?}");
+    }
+
+    /// A line across the whole page: from a letterhead it has one tone, from dirt on the glass
+    /// it varies.
+    #[test]
+    fn a_drawn_line_across_the_page_stays() {
+        let grain = |z: u32| (z * 7919 % 13) as u8;
+        let mut img = RgbImage::from_pixel(1240, 1754, Rgb([255; 3]));
+        (0..1240).for_each(|x| img.put_pixel(x, 1660, Rgb([204; 3])));
+        (0..1240).for_each(|x| (900..902).for_each(|y| img.put_pixel(x, y, Rgb([198 + grain(x); 3]))));
+        (0..1754).for_each(|y| (500..502).for_each(|x| img.put_pixel(x, y, Rgb([198 + grain(y); 3]))));
+        // Black, in a scan without greys: crooked by a pixel and with small gaps.
+        let form = |x: u32| (x % 97 > 1).then_some(1200 + x / 700);
+        (0..1240).for_each(|x| form(x).into_iter().for_each(|y| (y..y + 2).for_each(|y| img.put_pixel(x, y, Rgb([0; 3])))));
+        repair_scan_lines(&mut img, "both", 70);
+        assert!((0..1240).all(|x| img.get_pixel(x, 1660)[0] == 204 || (498..504).contains(&x)), "drawn line");
+        assert!((0..1240).filter(|x| form(*x).is_some_and(|y| img.get_pixel(*x, y)[0] < 30)).count() > 1190, "form");
+        assert!((0..1240).filter(|x| img.get_pixel(*x, 900)[0] < 235).count() < 60, "dirt across");
+        assert!((0..1754).filter(|y| img.get_pixel(500, *y)[0] < 235).count() < 60, "dirt along");
+        // A dashed line, and a black one in a scan: a little askew, with blurred edges.
+        let mut img = RgbImage::from_pixel(2480, 3508, Rgb([255; 3]));
+        (0..2480).filter(|x| x % 60 < 36).for_each(|x| (700..703).for_each(|y| img.put_pixel(x, y, Rgb([128; 3]))));
+        let mid = |x: u32| 2000. + x as f32 / 290.;
+        for (x, y) in (0..2480).flat_map(|x| (1990..2020).map(move |y| (x, y))) {
+            let off = (y as f32 - mid(x)) / 1.3;
+            img.put_pixel(x, y, Rgb([(255. - 215. * (-off * off).exp()) as u8 - (x * 7 % 5) as u8; 3]));
+        }
+        repair_scan_lines(&mut img, "both", 70);
+        assert!((0..2480).filter(|x| img.get_pixel(*x, 701)[0] == 128).count() > 1450, "dashes");
+        assert!((0..2480).filter(|x| img.get_pixel(*x, mid(*x).round() as u32)[0] < 110).count() > 2400, "black line in a scan");
+        // In a scan without greys dirt has one tone too.
+        let mut img = RgbImage::from_pixel(1654, 2339, Rgb([255; 3]));
+        (0..2339).for_each(|y| (500..502).for_each(|x| img.put_pixel(x, y, Rgb([0; 3]))));
+        repair_scan_lines(&mut img, "both", 70);
+        assert!((0..2339).filter(|y| img.get_pixel(500, *y)[0] < 235).count() < 60, "black dirt");
+        // The same on a page that was turned.
+        let mut img = RgbImage::from_pixel(1654, 2339, Rgb([255; 3]));
+        (0..1654).for_each(|x| (500..503).for_each(|y| img.put_pixel(x, y, Rgb([10; 3]))));
+        repair_scan_lines(&mut img, "both", 70);
+        assert!((0..1654).filter(|x| img.get_pixel(*x, 501)[0] < 235).count() < 60, "black dirt across");
+    }
+
+    /// The rules of a table that is nearly as wide as the page, on paper that is not quite white, and
+    /// the thin lines of a chart, whose tone varies.
+    #[test]
+    fn wide_tables_and_charts_keep_their_lines() {
+        let grain = |z: u32| (z * 7919 % 9) as u8;
+        let mut img = RgbImage::from_fn(1240, 1754, |x, y| Rgb([244 + grain(x + y * 3); 3]));
+        let rules = [500, 540, 620, 700];
+        rules.iter().for_each(|y| (25..1212).for_each(|x| (0..2).for_each(|d| img.put_pixel(x, y + d, Rgb([60 + grain(x) * 3; 3])))));
+        (0..1754).for_each(|y| (900..902).for_each(|x| img.put_pixel(x, y, Rgb([200 + grain(y); 3]))));
+        repair_scan_lines(&mut img, "both", 70);
+        remove_fold_marks(&mut img);
+        assert!(rules.iter().all(|y| (25..1212).filter(|x| img.get_pixel(*x, *y)[0] < 130).count() > 1150));
+        assert!((0..1754).filter(|y| img.get_pixel(900, *y)[0] < 235).count() < 60, "streak");
+        let mut img = RgbImage::from_pixel(2059, 2911, Rgb([255; 3]));
+        let lines = [1488, 1612, 1736, 1860, 1984];
+        lines.iter().for_each(|y| (250..1886).for_each(|x| (0..3).for_each(|d| img.put_pixel(x, y + d, Rgb([85 + (x / 28) as u8 + grain(x) * 2; 3])))));
+        remove_fold_marks(&mut img);
+        assert!(lines.iter().all(|y| (250..1886).all(|x| img.get_pixel(x, *y)[0] < 200)));
+    }
+
+    /// The grey rules of a table are darker than any fold and of one tone.
+    #[test]
+    fn grey_table_rules_are_no_folds() {
+        let grain = |x: u32, y: u32| ((x * 7919 + y * 104_729) % 17) as u8;
+        let mut img = RgbImage::from_pixel(2480, 3508, Rgb([255; 3]));
+        for y in [1200, 1290, 1380, 1470, 1560] {
+            for x in 230..2150u32 {
+                // Scanned a little askew.
+                let y = y + x / 400;
+                (y..y + 5).for_each(|y| img.put_pixel(x, y, Rgb([178 + grain(x, y); 3])));
+            }
+        }
+        let before = img.clone();
+        remove_fold_marks(&mut img);
+        fold_residue_rounds(&before, &mut img, 300.0, 5);
+        crate::residue::clean(&mut img, 300.0, crate::residue::Options { folds: true, holes: true, edges: true, specks: true });
+        for y in [1200, 1290, 1380, 1470, 1560] {
+            let left = (230..2150u32).filter(|x| img.get_pixel(*x, y + x / 400 + 2)[0] < 205).count();
+            assert!(left > 1850, "rule at {y}: {left}");
+        }
+        // A single crease that ends inside the page: pale and even, or deeper and uneven.
+        for (depth, rough) in [(15., 0.1), (45., 0.3)] {
+            let wave = |x: u32| 1. + rough * ((x as f32 / 90.).sin() + (x as f32 / 37.).sin());
+            let mut img = RgbImage::from_fn(2480, 3508, |x, y| {
+                let off = (y as f32 - 1200. - x as f32 / 400.) / 4.;
+                let dip = if (110..2370).contains(&x) { depth * wave(x) * (-off * off).exp() } else { 0. };
+                Rgb([(255. - dip) as u8; 3])
+            });
+            let before = img.clone();
+            remove_fold_marks(&mut img);
+            fold_residue_rounds(&before, &mut img, 300.0, 5);
+            let left = (110..2370u32).filter(|x| img.get_pixel(*x, 1200 + x / 400)[0] < 240).count();
+            assert!(left < 400, "crease of {depth}: {left}");
+        }
     }
 }

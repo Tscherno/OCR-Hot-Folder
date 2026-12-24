@@ -1152,8 +1152,26 @@ pub fn noise_level(img: &RgbImage) -> f32 {
     if n == 0.0 { 0.0 } else { (sum / n) as f32 }
 }
 
-/// Stretch levels so the paper becomes white (95th percentile → 255).
-pub fn whiten_background(img: &mut RgbImage) {
+/// Stretch levels so the paper becomes white (95th percentile → 255). With `keep_colour` paper
+/// in a strong colour keeps it. For reading it had better go, as it takes the grain with it.
+pub fn whiten_background(img: &mut RgbImage, keep_colour: bool) {
+    let (plain, coloured) = white_point(img);
+    let wp = if keep_colour { coloured } else { plain };
+    for p in img.pixels_mut() {
+        for k in 0..3 {
+            p.0[k] = ((p.0[k] as u32 * 255) / wp).min(255) as u8;
+        }
+    }
+}
+
+/// Paper in a strong colour, such as orange. White print on a dark red ground is none.
+pub fn coloured_paper(img: &RgbImage) -> bool {
+    let (plain, coloured) = white_point(img);
+    plain >= 140 && coloured > plain + 8
+}
+
+/// The brightness of the paper, and what it counts as when its colour is to stay.
+fn white_point(img: &RgbImage) -> (u32, u32) {
     let g = imageops::grayscale(img);
     let mut hist = [0u64; 256];
     for p in g.pixels() {
@@ -1169,12 +1187,8 @@ pub fn whiten_background(img: &mut RgbImage) {
             break;
         }
     }
-    let wp = wp.max(64);
-    for p in img.pixels_mut() {
-        for k in 0..3 {
-            p.0[k] = ((p.0[k] as u32 * 255) / wp).min(255) as u8;
-        }
-    }
+    let coloured = crate::cleanup::paper_level(wp as u8, crate::cleanup::mean_colour(wp as u8, img.pixels().zip(g.as_raw().iter().copied()))).round() as u32;
+    (wp.max(64), coloured.max(64))
 }
 
 /// 3×3 median filter (reduces scanner/ISO noise).

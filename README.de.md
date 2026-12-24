@@ -26,7 +26,7 @@ Server: keine Cloud, kein Konto, keine Grafikkarte.
 2. **Eingang.** Der Dienst bemerkt die neue Datei und rührt sie erst an, wenn sie vollständig ist. Ein Scan, der noch
    übertragen wird, wird nie halb gelesen.
 3. **Verarbeitung.** Hier steckt die Zeit. Die Seite wird aufrecht gedreht und gerade gerichtet. Graues Papier wird weiß, Falzlinien,
-   Streifen, Staub und die Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Echte Fotos und Titelblätter mit wenig Text bleiben unverändert. Dann wird jede Zeile aus mehreren leicht
+   Streifen, Staub und die Lochung werden so weit wie möglich entfernt, das Papierformat bleibt. Tabellenlinien, farbige Flächen, blasse Logos und Fotos auf der Seite bleiben, wie sie gedruckt sind. Ganze Fotos und Titelblätter mit wenig Text bleiben unverändert. Dann wird jede Zeile aus mehreren leicht
    unterschiedlichen Ausschnitten gelesen, die Ergebnisse stimmen ab, und Wortlisten prüfen die Wörter.
 4. **Ausgabe.** Das fertige PDF sieht aus wie die Seite, nur sauberer, und trägt den Text unsichtbar dahinter. Es
    erscheint in einem Stück in dem Ordner, den Paperless überwacht (`consume`).
@@ -78,18 +78,18 @@ einige Pünktchen der Rückseite. Alle Seiten sind erfunden.*
 
 | Seite | Paperless-ngx allein | Mit OCR Hot Folder | im schnellen Modus |
 |---|---|---|---|
-| Sauberer Ausdruck | 99,1 % | 100,0 % | 99,8 % |
-| Schief, 200 dpi | 99,1 % | 99,6 % | 99,3 % |
+| Sauberer Ausdruck | 99,1 % | 100,0 % | 100,0 % |
+| Schief, 200 dpi | 99,1 % | 100,0 % | 99,6 % |
 | Gefaltet, gelocht, staubig, auf grauem Papier | 98,2 % | 98,9 % | 98,9 % |
-| Rückseite scheint durch | 98,9 % | 100,0 % | 97,2 % |
+| Rückseite scheint durch | 98,9 % | 100,0 % | 96,3 % |
 | Fax | 91,0 % | 98,9 % | 98,7 % |
 | Handyfoto | 91,3 % | 99,8 % | 100,0 % |
-| **Alle** | **96,3 %** | **99,5 %** | **99,0 %** |
+| **Alle** | **96,3 %** | **99,6 %** | **98,9 %** |
 
 Das ist ein kleiner eigener Test mit gezeichneten Seiten, also ein Anhaltspunkt: Probiere es am besten mit eigenen Scans. Verbessert
 wurde das Programm an einem ähnlichen Satz derselben Dokumente, seit Version 0.2.3 auch an diesen Seiten. Fünf Seiten je Art sind wenig, vor allem Fotos schwanken stark: Auf einem früheren Satz las
 Paperless dort nur 57 % der Wörter richtig, OCR Hot Folder fast alle. Gezählt sind fehlende und falsch gelesene Wörter. Überzählige kommen
-dazu: keine beim genauen Lesen, 2 im schnellen Modus, 2 bei Paperless. Beide liefen auf demselben
+dazu: keine beim genauen Lesen, 1 im schnellen Modus, 2 bei Paperless. Beide liefen auf demselben
 Server mit vier Kernen: die Erkennung von Paperless-ngx 3.6 (OCRmyPDF) mit Standardeinstellungen für Deutsch und Englisch, OCR Hot Folder mit eingeschaltetem
 *Fotografierte Seiten glätten*, das ab Werk aus ist. Die Skripte liegen in [tests](tests), die Befehle dazu im [englischen README](README.md#development).
 
